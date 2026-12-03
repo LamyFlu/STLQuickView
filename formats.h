@@ -1,7 +1,6 @@
 #pragma once
 
-// Model loading for the viewer: STL, 3MF, OBJ and PLY. Only geometry is loaded; colours,
-// materials and textures are detected (for an on-screen notice) but never read.
+// Model loading for the viewer: STL, 3MF, OBJ and PLY. 3MF display colours are optional.
 
 #include "mesh.h"
 #include <cstdint>
@@ -23,6 +22,7 @@ struct Model {
     stl::Mesh mesh;
     std::vector<Part> parts;   // at least one
     bool hasColor{};           // the file carries colour / material / texture data
+    bool sliced{};             // the 3MF package also contains G-code
     std::wstring format;       // L"STL", L"3MF", L"OBJ" or L"PLY"
     std::wstring unit;         // e.g. L" mm" when the file states its unit, otherwise empty
 };
@@ -31,7 +31,7 @@ struct Model {
 // `maxUnpacked` caps the total bytes a 3MF may inflate to (0 = the viewer's 1 GiB default).
 // `limits` caps file size and face count; stl::TooLarge is thrown past them.
 Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUnpacked = 0,
-           stl::Limits limits = {});
+           stl::Limits limits = {}, bool loadColors = false);
 
 // Returns the encoded bytes (PNG or JPEG) of the picture a 3MF carries for its first plate or
 // for the whole package, or an empty string. Reads only the ZIP directory and that one image.

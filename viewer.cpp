@@ -25,8 +25,11 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 namespace {
 constexpr WORD OpenButton = 101, ResetButton = 102, SettingsButton = 104, AxesCommand = 105, GridCommand = 106,
-               ConfirmButton = 108, CancelLoadButton = 109;
+               ConfirmButton = 108, CancelLoadButton = 109, LoadColorButton = 110,
+               PerspectiveCommand = 111;
 constexpr UINT_PTR AnimTimer = 107;
+// Window title: the product name and the version from the VERSION file.
+constexpr wchar_t AppTitle[] = L"STL Quick View " STLQV_VERSION_WSTR;
 constexpr UINT LoadDone = WM_APP + 1, RendererLost = WM_APP + 2;
 constexpr double Pi = 3.141592653589793, HalfTurn = Pi, QuarterTurn = Pi / 2, FullTurn = 2 * Pi;
 
@@ -60,6 +63,7 @@ struct LoadResult {
     std::wstring error;
     // The file is over the normal limits: ask before loading it with the extended ones.
     bool tooLarge{};
+    bool recolor{}, colorsRequested{};
     uint64_t faces{}, bytes{};
 };
 
@@ -71,7 +75,7 @@ constexpr RendererOption RendererOptions[] = {
 };
 
 struct App {
-    HWND window{}, canvas{}, surface{}, cube{}, parts{}, open{}, reset{}, settings{};
+    HWND window{}, canvas{}, surface{}, cube{}, parts{}, open{}, reset{}, settings{}, loadColor{};
     HFONT bodyFont{}, titleFont{};
     HBRUSH panelBrush{};
     UINT dpi = 96;
@@ -82,7 +86,8 @@ struct App {
     size_t faces{};
     std::vector<model::Part> partList; // at least one part once a model is loaded
     int selectedPart = -1;             // -1 shows every part
-    bool hasColor{};                   // the file carries colours we did not load
+    bool hasColor{}, colorsLoaded{}, colorsRequested{}, colorError{}, sliced{};
+    bool autoColors = ReadSetting(L"AutoLoad3mfColors", 0) != 0;
     std::wstring format, fileUnit;     // e.g. L"3MF", L" mm" (empty when the file has no unit)
     int partsScroll{}, partsHover = -2;   // -2: nothing hovered, -1: "全部顯示"
     stl::View view;
@@ -97,6 +102,7 @@ struct App {
     UINT drag{};
     bool showAxes = ReadSetting(L"ShowAxes", 1) != 0;
     bool showGrid = ReadSetting(L"ShowGrid", 1) != 0;
+    bool perspective = ReadSetting(L"Perspective", 1) != 0;   // perspective camera (like Cura)
     UINT unit = std::min<UINT>(ReadSetting(L"Unit", 0), ARRAYSIZE(Units) - 1);
     stl::View animFrom, animTo;
     ULONGLONG animStart{};
@@ -145,32 +151,37 @@ private:
     size_t size{};
 };
 
-std::vector<render::Vertex> BuildVertices(const stl::Mesh& mesh) {
+std::vector<render::Vertex> BuildVertices(const stl::Mesh& mesh, COLORREF fallback) {
     std::vector<render::Vertex> vertices(mesh.triangles.size() * 3);
     render::Vertex* out = vertices.data();
-    for (const auto& t : mesh.triangles) {
+    for (size_t i = 0; i < mesh.triangles.size(); ++i) {
+        const auto& t = mesh.triangles[i];
         const float ax = t.b.x - t.a.x, ay = t.b.y - t.a.y, az = t.b.z - t.a.z;
         const float bx = t.c.x - t.a.x, by = t.c.y - t.a.y, bz = t.c.z - t.a.z;
         const float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
         const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
         const stl::Point n = length > 0 ? stl::Point{nx / length, ny / length, nz / length}
                                         : stl::Point{0, 0, 1};
-        *out++ = {t.a, n};
-        *out++ = {t.b, n};
-        *out++ = {t.c, n};
+        std::array<uint32_t, 3> colors{};
+        if (!mesh.colors.empty()) colors = mesh.colors[i];
+        *out++ = {t.a, n, colors[0] ? colors[0] : fallback};
+        *out++ = {t.b, n, colors[1] ? colors[1] : fallback};
+        *out++ = {t.c, n, colors[2] ? colors[2] : fallback};
     }
     return vertices;
 }
 
 void ReadModel(const std::wstring& path, const std::shared_ptr<LoadResult>& result, HWND notify,
-               bool extended) noexcept {
+               bool extended, COLORREF fallback) noexcept {
     try {
         const stl::Limits limits = extended ? stl::ExtendedLimits : stl::Limits{};
         {
             const MappedFile file(path, limits.bytes);
-            result->model = model::Load(path, file.Bytes(), 0, limits);
+            result->model = model::Load(path, file.Bytes(), 0, limits, result->colorsRequested);
         }
-        result->vertices = BuildVertices(result->model.mesh);
+        if (result->model.sliced && result->model.mesh.triangles.empty())
+            result->error = L"這是已切片的 3MF 檔案，內含 G-code，沒有可顯示的 3D 模型。";
+        result->vertices = BuildVertices(result->model.mesh, fallback);
     } catch (const stl::TooLarge& error) {
         if (extended) {
             result->error = L"這個模型超過可載入的上限（3,000 萬個三角面或 2 GiB）。";
@@ -277,7 +288,7 @@ std::wstring OversizeMessage(uint64_t faces, uint64_t bytes) {
     return text + L"載入需要較多時間，確定要載入嗎？";
 }
 
-void OpenModel(App& app, std::wstring path, bool extended = false) {
+void OpenModel(App& app, std::wstring path, bool extended = false, bool recolor = false) {
     if (app.loading) {
         app.queued = std::move(path);
         return;
@@ -285,25 +296,33 @@ void OpenModel(App& app, std::wstring path, bool extended = false) {
     ShowConfirm(app, false);
     app.extendedLoad = extended;
     try {
-        app.filename = std::filesystem::path(path).filename().wstring();
-        app.path = path;
-        app.mesh = {};
-        app.faces = 0;
-        app.partList.clear();
-        app.selectedPart = -1;
-        app.hasColor = false;
-        app.gpuModel = false;
-        ShowWindow(app.parts, SW_HIDE);
-        if (app.renderer) app.renderer->Upload({});
-        ShowSurface(app);
         auto result = std::make_shared<LoadResult>();
-        std::thread(ReadModel, std::move(path), result, app.window, extended).detach();
+        result->recolor = recolor;
+        result->colorsRequested = recolor || app.autoColors || (app.keepView && app.colorsRequested);
+        app.colorError = false;
+        if (!recolor) {
+            app.filename = std::filesystem::path(path).filename().wstring();
+            app.path = path;
+            SetWindowTextW(app.window, (app.filename + L" - " + AppTitle).c_str());
+            app.mesh = {};
+            app.faces = 0;
+            app.partList.clear();
+            app.selectedPart = -1;
+            app.hasColor = app.colorsLoaded = app.colorsRequested = app.sliced = false;
+            app.gpuModel = false;
+            ShowWindow(app.parts, SW_HIDE);
+            if (app.renderer) app.renderer->Upload({});
+            ShowSurface(app);
+        }
+        std::thread(ReadModel, std::move(path), result, app.window, extended, app.palette.model).detach();
         app.loading = std::move(result);
-        app.message = L"正在載入模型…";
+        if (!recolor) app.message = L"正在載入模型…";
     } catch (const std::exception&) {
-        app.message = L"無法開始載入模型。";
+        if (recolor) app.colorError = true;
+        else app.message = L"無法開始載入模型。";
     }
-    EnableWindow(app.reset, FALSE);
+    if (recolor) LayoutParts(app);
+    else EnableWindow(app.reset, FALSE);
     Refresh(app);
 }
 
@@ -313,7 +332,13 @@ void FinishLoad(App& app) {
     if (!app.queued.empty()) {
         auto path = std::move(app.queued);
         app.queued.clear();
+        app.keepView = false;
         OpenModel(app, std::move(path));
+        return;
+    }
+    if (result->recolor && (result->tooLarge || !result->error.empty())) {
+        app.colorError = true;
+        LayoutParts(app);
         return;
     }
     if (result->tooLarge) {
@@ -328,15 +353,21 @@ void FinishLoad(App& app) {
     app.faces = app.mesh.triangles.size();
     app.partList = std::move(loaded.parts);
     app.hasColor = loaded.hasColor;
+    app.colorsLoaded = !app.mesh.colors.empty();
+    app.colorsRequested = result->colorsRequested;
+    app.sliced = loaded.sliced;
     app.format = loaded.format;
     app.fileUnit = loaded.unit;
-    app.selectedPart = -1;
-    app.partsScroll = 0;
+    if (!result->recolor || app.selectedPart >= int(app.partList.size())) app.selectedPart = -1;
+    if (!result->recolor) app.partsScroll = 0;
     app.gpuModel = app.faces > 0 && app.renderer && app.renderer->Upload(std::move(result->vertices));
     // The CPU renderer is the only other reader of the triangles.
-    if (app.gpuModel) std::vector<stl::Triangle>{}.swap(app.mesh.triangles);
+    if (app.gpuModel) {
+        std::vector<stl::Triangle>{}.swap(app.mesh.triangles);
+        std::vector<std::array<uint32_t, 3>>{}.swap(app.mesh.colors);
+    }
     app.message = std::move(result->error);
-    if (!app.keepView) app.view = {};
+    if (!app.keepView && !result->recolor) app.view = {};
     app.keepView = false;
     EnableWindow(app.reset, app.faces > 0);
     ShowSurface(app);
@@ -477,10 +508,12 @@ GridSpacing GridFor(const App& app) {
 render::Scene BuildScene(const App& app, int width, int height) {
     render::Scene scene;
     scene.view = app.view;
+    scene.perspective = app.perspective;
     scene.width = width;
     scene.height = height;
     scene.background = app.palette.background;
     scene.model = app.palette.model;
+    scene.modelColors = app.colorsLoaded;
     if (app.selectedPart >= 0 && size_t(app.selectedPart) < app.partList.size()) {
         const auto& part = app.partList[size_t(app.selectedPart)];
         scene.first = uint32_t(part.first * 3);
@@ -544,20 +577,10 @@ void PaintCanvas(App& app, HDC dc, RECT bounds) {
             count = app.partList[size_t(app.selectedPart)].count;
         }
         const int frameWidth = std::max(1, int(width * shrink)), frameHeight = std::max(1, int(height * shrink));
-        // Fold the part placement into the view: zoom by its scale and pan its centre to the middle.
-        stl::View view = app.view;
-        if (const auto shown = Shown(app); shown.scale != 1) {
-            const double cy = std::cos(view.yaw), sy = std::sin(view.yaw);
-            const double cp = std::cos(view.pitch), sp = std::sin(view.pitch);
-            const auto& o = shown.offset;
-            const double across = cy * o.x - sy * o.y, up = sp * (sy * o.x + cy * o.y) + cp * o.z;
-            view.zoom *= shown.scale;
-            const double unit = 0.89 * std::min(frameWidth, frameHeight) * view.zoom;
-            view.panX -= across * unit / frameWidth;
-            view.panY += up * unit / frameHeight;
-        }
-        const auto frame = stl::Render(app.mesh, frameWidth, frameHeight, view, 100'000, 30'000'000,
-                                      app.palette, false, first, count);
+        const auto shown = Shown(app);
+        const auto frame = stl::Render(app.mesh, frameWidth, frameHeight, app.view, 100'000, 30'000'000,
+                                      app.palette, false, first, count,
+                                      {app.perspective, shown.offset, shown.scale});
         stl::PaintFrame(dc, bounds, frame);
         return;
     }
@@ -655,6 +678,12 @@ void ToggleAxes(App& app) {
     RefreshView(app);
 }
 
+void TogglePerspective(App& app) {
+    app.perspective = !app.perspective;
+    WriteSetting(L"Perspective", app.perspective);
+    RefreshView(app);
+}
+
 void ToggleGrid(App& app) {
     app.showGrid = !app.showGrid;
     WriteSetting(L"ShowGrid", app.showGrid);
@@ -692,12 +721,14 @@ void Settings(App& app) {
     }
     AppendMenuW(menu, MF_STRING | (app.showAxes ? MF_CHECKED : 0), 10, L"顯示座標軸\tA");
     AppendMenuW(menu, MF_STRING | (app.showGrid ? MF_CHECKED : 0), 11, L"顯示地板格線\tG");
+    AppendMenuW(menu, MF_STRING | (app.perspective ? MF_CHECKED : 0), 13, L"透視投影\tP");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(units), L"尺寸單位");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(engines), L"繪圖引擎");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 1, L"背景顏色…");
     AppendMenuW(menu, MF_STRING, 2, L"模型顏色…");
     AppendMenuW(menu, MF_STRING, 3, L"還原預設顏色");
+    AppendMenuW(menu, MF_STRING | (app.autoColors ? MF_CHECKED : 0), 12, L"自動載入 3MF 顏色");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"STL Quick View 版本 " STLQV_VERSION_WSTR);
     RECT anchor{};
@@ -708,6 +739,14 @@ void Settings(App& app) {
     if (!choice) return;
     if (choice == 10) return ToggleAxes(app);
     if (choice == 11) return ToggleGrid(app);
+    if (choice == 13) return TogglePerspective(app);
+    if (choice == 12) {
+        app.autoColors = !app.autoColors;
+        WriteSetting(L"AutoLoad3mfColors", app.autoColors);
+        if (app.autoColors && !app.loading && app.faces && app.format == L"3MF" && app.hasColor && !app.colorsRequested)
+            OpenModel(app, app.path, app.extendedLoad, true);
+        return;
+    }
     if (choice >= int(EngineBase) && choice < int(EngineBase + ARRAYSIZE(RendererOptions))) {
         if (UINT(choice) - EngineBase != app.rendererChoice) {
             app.rendererChoice = UINT(choice) - EngineBase;
@@ -722,6 +761,7 @@ void Settings(App& app) {
         Refresh(app);
         return;
     }
+    const COLORREF oldModel = app.palette.model;
     if (choice == 3) {
         app.palette = {};
     } else {
@@ -741,6 +781,9 @@ void Settings(App& app) {
                                        &app.palette.model, sizeof(COLORREF));
     if (background != ERROR_SUCCESS || model != ERROR_SUCCESS)
         MessageBoxW(app.window, L"顏色已套用，系統無法儲存這次的設定。", L"STL Quick View", MB_OK | MB_ICONINFORMATION);
+    if (app.palette.model != oldModel && app.colorsLoaded && !app.loading &&
+        app.gpuModel && app.renderer->Api() == L"OpenGL")
+        OpenModel(app, app.path, app.extendedLoad, true);
     Refresh(app);
 }
 
@@ -961,26 +1004,32 @@ LRESULT CALLBACK CubeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 // load. Clicking a part shows only that part and frames it; "全部顯示" brings everything back.
 
 struct PartsLayout {
-    int pad, notice, header, row;
+    int pad, sliced, notice, header, row;
     int rowsTop;        // y of the first row, before scrolling
     int rows;           // number of rows ("全部顯示" + parts), 0 when no list
     int contentHeight;  // full height of the panel content
 };
 
+bool CanLoadColors(const App& app) {
+    return app.hasColor && app.format == L"3MF" && !app.colorsLoaded && (!app.colorsRequested || app.colorError);
+}
+
 PartsLayout MeasureParts(const App& app) {
-    PartsLayout l{app.Px(8), app.hasColor ? app.Px(54) : 0, 0, app.Px(32), 0, 0, 0};
+    PartsLayout l{app.Px(8), app.sliced ? app.Px(47) : 0,
+                  app.hasColor ? app.Px(CanLoadColors(app) ? 84 : 54) : 0,
+                  0, app.Px(32), 0, 0, 0};
     if (app.partList.size() > 1) {
         l.header = app.Px(28);
         l.rows = int(app.partList.size()) + 1;
     }
-    l.rowsTop = l.pad + l.notice + l.header;
+    l.rowsTop = l.pad + l.sliced + l.notice + l.header;
     l.contentHeight = l.rowsTop + l.rows * l.row + l.pad;
     return l;
 }
 
 void LayoutParts(App& app) {
     if (!app.parts) return;
-    const bool show = app.faces > 0 && (app.partList.size() > 1 || app.hasColor);
+    const bool show = app.faces > 0 && (app.partList.size() > 1 || app.hasColor || app.sliced);
     if (!show) {
         ShowWindow(app.parts, SW_HIDE);
         return;
@@ -995,6 +1044,15 @@ void LayoutParts(App& app) {
     app.partsScroll = std::clamp(app.partsScroll, 0, maxScroll);
     SetWindowPos(app.parts, HWND_TOP, canvas.left + margin, canvas.top + margin, app.Px(240), std::max(0, height),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (CanLoadColors(app)) {
+        const int y = l.pad + l.sliced + app.Px(47) - app.partsScroll;
+        SetWindowTextW(app.loadColor, app.loading ? L"載入顏色中…" : L"載入顏色");
+        EnableWindow(app.loadColor, !app.loading);
+        SetWindowPos(app.loadColor, HWND_TOP, app.Px(28), y, app.Px(100), app.Px(27),
+                     SWP_NOACTIVATE | (y + app.Px(27) > 0 && y < height ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    } else {
+        ShowWindow(app.loadColor, SW_HIDE);
+    }
     InvalidateRect(app.parts, nullptr, FALSE);
 }
 
@@ -1089,26 +1147,39 @@ void PaintParts(App& app, HWND window, HDC target) {
         const auto l = MeasureParts(app);
         const float inset = float(app.Px(12));
         const float scroll = float(app.partsScroll);
-        if (l.notice) {
-            // Colour notice: the file has colours / materials, but only the shape is shown.
+        if (l.sliced) {
             const float y = float(l.pad) - scroll;
+            g.DrawString(L"已切片的 3MF（含 G-code）", -1, app.partsBold.get(),
+                         Gdiplus::RectF(inset, y + float(app.Px(3)), float(width) - 2 * inset, float(app.Px(22))),
+                         &leftText, &primary);
+            g.DrawString(L"目前顯示封裝內附的模型", -1, app.partsSmall.get(),
+                         Gdiplus::RectF(inset, y + float(app.Px(24)), float(width) - 2 * inset, float(app.Px(20))),
+                         &leftText, &secondary);
+        }
+        if (l.notice) {
+            const float y = float(l.pad + l.sliced) - scroll;
             const float dot = float(app.Px(8));
-            Gdiplus::SolidBrush amber(Gdiplus::Color(255, 245, 182, 66));
-            g.FillEllipse(&amber, inset, y + float(app.Px(11)), dot, dot);
+            Gdiplus::SolidBrush indicator(app.colorsLoaded ? Gdiplus::Color(255, 100, 207, 148)
+                                                           : Gdiplus::Color(255, 245, 182, 66));
+            g.FillEllipse(&indicator, inset, y + float(app.Px(11)), dot, dot);
             g.DrawString(L"此檔案含有顏色資訊", -1, app.partsBold.get(),
                          Gdiplus::RectF(inset + dot + float(app.Px(8)), y + float(app.Px(3)), float(width) - 2 * inset, float(app.Px(22))),
                          &leftText, &primary);
-            g.DrawString(L"僅載入外形，未套用顏色與材質", -1, app.partsSmall.get(),
+            const wchar_t* status = app.colorsLoaded ? L"已載入可支援的表面顏色"
+                                  : app.colorError ? L"顏色載入失敗，可重試"
+                                  : app.format == L"3MF" && app.colorsRequested ? L"沒有可顯示的表面顏色"
+                                  : L"僅載入外形，未套用顏色與材質";
+            g.DrawString(status, -1, app.partsSmall.get(),
                          Gdiplus::RectF(inset + dot + float(app.Px(8)), y + float(app.Px(24)), float(width) - 2 * inset - dot, float(app.Px(20))),
                          &leftText, &secondary);
             if (l.rows) {
                 Gdiplus::Pen divider(dark ? Gdiplus::Color(36, 255, 255, 255) : Gdiplus::Color(36, 0, 0, 0), 1);
-                const float line = float(l.pad + l.notice) - scroll - 0.5f;
+                const float line = float(l.pad + l.sliced + l.notice) - scroll - 0.5f;
                 g.DrawLine(&divider, inset, line, float(width) - inset, line);
             }
         }
         if (l.rows) {
-            const float y = float(l.pad + l.notice) - scroll;
+            const float y = float(l.pad + l.sliced + l.notice) - scroll;
             g.DrawString((L"物件（" + std::to_wstring(app.partList.size()) + L"）").c_str(), -1, app.partsSmall.get(),
                          Gdiplus::RectF(inset, y, float(width) - 2 * inset, float(l.header)), &leftText, &secondary);
             for (int r = 0; r < l.rows; ++r) {
@@ -1152,6 +1223,12 @@ LRESULT CALLBACK PartsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (!app) return DefWindowProcW(window, msg, wp, lp);
     switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == LoadColorButton && HIWORD(wp) == BN_CLICKED && !app->loading && CanLoadColors(*app))
+            OpenModel(*app, app->path, app->extendedLoad, true);
+        return 0;
+    case WM_DRAWITEM:
+        return SendMessageW(app->window, msg, wp, lp);
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -1186,7 +1263,7 @@ LRESULT CALLBACK PartsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(window, &area);
         const int maxScroll = std::max(0, MeasureParts(*app).contentHeight - int(area.bottom));
         app->partsScroll = std::clamp(app->partsScroll - GET_WHEEL_DELTA_WPARAM(wp) * app->Px(32) / 120, 0, maxScroll);
-        InvalidateRect(window, nullptr, FALSE);
+        LayoutParts(*app);
         return 0;
     }
     case WM_SETCURSOR:
@@ -1273,19 +1350,33 @@ void Layout(App& app) {
     RECT box{};
     GetClientRect(app.window, &box);
     const int w = box.right, h = box.bottom;
-    MoveWindow(app.open, w - app.Px(307), app.Px(17), app.Px(98), app.Px(34), TRUE);
-    MoveWindow(app.reset, w - app.Px(199), app.Px(17), app.Px(93), app.Px(34), TRUE);
-    MoveWindow(app.settings, w - app.Px(96), app.Px(17), app.Px(76), app.Px(34), TRUE);
-    // Confirmation buttons sit under the canvas message (see PaintCanvas).
     const int canvasTop = app.Px(68), canvasHeight = std::max(0, h - app.Px(114));
-    const int buttonsY = canvasTop + canvasHeight / 2 + app.Px(96);
-    SetWindowPos(app.confirm, HWND_TOP, w / 2 - app.Px(106), buttonsY, app.Px(100), app.Px(34), SWP_NOACTIVATE);
-    SetWindowPos(app.cancelLoad, HWND_TOP, w / 2 + app.Px(6), buttonsY, app.Px(100), app.Px(34), SWP_NOACTIVATE);
-    MoveWindow(app.canvas, 0, app.Px(68), w, std::max(0, h - app.Px(114)), TRUE);
-    SetWindowPos(app.cube, HWND_TOP, w - app.Px(122), app.Px(78), app.Px(110), app.Px(110),
-                 SWP_NOACTIVATE);
+    const int buttonsY = canvasTop + canvasHeight / 2 + app.Px(96);   // under the canvas message
+    // Move everything in one batch and without copying the old pixels: during a resize, copied
+    // pixels of one owner-drawn button would otherwise land on another (the light-blue "開啟模型"
+    // smearing over "重設視角"). Each control is repainted from scratch instead.
+    struct Placement { HWND window; HWND after; int x, y, cx, cy; };
+    const Placement placements[] = {
+        {app.open, nullptr, w - app.Px(307), app.Px(17), app.Px(98), app.Px(34)},
+        {app.reset, nullptr, w - app.Px(199), app.Px(17), app.Px(93), app.Px(34)},
+        {app.settings, nullptr, w - app.Px(96), app.Px(17), app.Px(76), app.Px(34)},
+        {app.canvas, nullptr, 0, canvasTop, w, canvasHeight},
+        {app.confirm, HWND_TOP, w / 2 - app.Px(106), buttonsY, app.Px(100), app.Px(34)},
+        {app.cancelLoad, HWND_TOP, w / 2 + app.Px(6), buttonsY, app.Px(100), app.Px(34)},
+        {app.cube, HWND_TOP, w - app.Px(122), app.Px(78), app.Px(110), app.Px(110)},
+    };
+    const auto flags = [](const Placement& p) {
+        return UINT(SWP_NOACTIVATE | SWP_NOCOPYBITS | (p.after ? 0 : SWP_NOZORDER));
+    };
+    HDWP batch = BeginDeferWindowPos(int(std::size(placements)));
+    for (const auto& p : placements)
+        if (batch && p.window) batch = DeferWindowPos(batch, p.window, p.after, p.x, p.y, p.cx, p.cy, flags(p));
+    if (!batch || !EndDeferWindowPos(batch)) {   // fall back to moving them one by one
+        for (const auto& p : placements)
+            if (p.window) SetWindowPos(p.window, p.after, p.x, p.y, p.cx, p.cy, flags(p));
+    }
     LayoutParts(app);
-    Refresh(app);
+    RedrawWindow(app.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void Fonts(App& app) {
@@ -1324,9 +1415,13 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                                       0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(SettingsButton)), nullptr, nullptr);
         app->cube = CreateWindowExW(0, CubeClass, L"視角立方體", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                     0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
-        app->parts = CreateWindowExW(0, PartsClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS,
+        app->parts = CreateWindowExW(WS_EX_CONTROLPARENT, PartsClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                                      0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
         if (!app->canvas || !app->open || !app->reset || !app->settings || !app->cube || !app->parts) return -1;
+        app->loadColor = CreateWindowExW(0, L"BUTTON", L"載入顏色", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                                        0, 0, 0, 0, app->parts, reinterpret_cast<HMENU>(INT_PTR(LoadColorButton)),
+                                        nullptr, nullptr);
+        if (!app->loadColor) return -1;
         EnableWindow(app->reset, FALSE);
         DragAcceptFiles(window, TRUE);
         CreateRenderer(*app);
@@ -1358,6 +1453,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == SettingsButton) Settings(*app);
         if (LOWORD(wp) == AxesCommand) ToggleAxes(*app);
         if (LOWORD(wp) == GridCommand) ToggleGrid(*app);
+        if (LOWORD(wp) == PerspectiveCommand) TogglePerspective(*app);
         return 0;
     case WM_TIMER:
         if (wp == AnimTimer) StepAnimation(*app);
@@ -1390,7 +1486,8 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                                : (pressed ? RGB(50, 69, 91) : RGB(34, 49, 69));
         SetDCBrushColor(item.hDC, fill);
         FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        const wchar_t* label = item.CtlID == OpenButton ? L"開啟模型" : item.CtlID == ConfirmButton ? L"仍要載入"
+        const wchar_t* label = item.CtlID == LoadColorButton ? (app->loading ? L"載入顏色中…" : L"載入顏色")
+                             : item.CtlID == OpenButton ? L"開啟模型" : item.CtlID == ConfirmButton ? L"仍要載入"
                              : item.CtlID == CancelLoadButton ? L"取消" : item.CtlID == ResetButton ? L"重設視角" : L"設定";
         DrawTextLine(item.hDC, label, item.rcItem, app->bodyFont,
                      main ? Background : (disabled ? RGB(120, 140, 158) : Primary),
@@ -1426,7 +1523,8 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if (const auto grid = GridFor(*app); grid.step > 0)
                 footer += L"   ·   格線 " + FormatLength(grid.step, EffectiveUnit(*app)) + suffix;
             footer += L"   ·   " + app->format;
-            if (app->hasColor) footer += L"（含顏色資訊，未載入）";
+            if (app->hasColor) footer += app->colorsLoaded ? L"（已載入表面顏色）" : L"（含顏色資訊，未載入）";
+            if (app->sliced) footer += L"   ·   已切片（含 G-code）";
             if (app->gpuModel) {
                 footer += L"   ·   " + app->renderer->Api();
                 if (app->renderer->Software()) footer += L"（軟體繪圖，未啟用顯示卡加速）";
@@ -1474,7 +1572,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     App app;
     app.dpi = GetDpiForSystem();
-    const HWND window = CreateWindowExW(0, AppClass, L"STL Quick View",
+    const HWND window = CreateWindowExW(0, AppClass, AppTitle,
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
         app.Px(920), app.Px(660), nullptr, nullptr, instance, &app);
     if (!window) return 1;
@@ -1485,7 +1583,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(args);
     }
     ACCEL shortcuts[] = {{FVIRTKEY | FCONTROL, 'O', OpenButton}, {FVIRTKEY, VK_HOME, ResetButton},
-                         {FVIRTKEY, 'A', AxesCommand}, {FVIRTKEY, 'G', GridCommand}};
+                         {FVIRTKEY, 'A', AxesCommand}, {FVIRTKEY, 'G', GridCommand},
+                         {FVIRTKEY, 'P', PerspectiveCommand}};
     HACCEL keys = CreateAcceleratorTableW(shortcuts, ARRAYSIZE(shortcuts));
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

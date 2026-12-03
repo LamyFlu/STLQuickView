@@ -577,10 +577,79 @@ struct Component {
     Affine transform;
 };
 
+uint32_t DisplayColor(string_view value) {
+    if (!value.starts_with('#') || (value.size() != 7 && value.size() != 9)) return 0;
+    value.remove_prefix(1);
+    uint32_t rgb{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), rgb, 16);
+    if (error != std::errc{} || end != value.data() + value.size()) return 0;
+    if (value.size() == 8) rgb >>= 8;
+    return 0xff000000u | RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+}
+
+constexpr uint32_t NoProperty = UINT32_MAX;
+struct FaceProperty {
+    uint32_t group{};
+    std::array<uint32_t, 3> indices{NoProperty, NoProperty, NoProperty};
+    uint32_t filament{};
+};
+
+// Decodes a PrusaSlicer / Bambu Studio paint string (paint_color, mmu_segmentation) and returns
+// the filament slot covering most of the face, or 0 for the object's own filament.
+// The string is a depth-first tree of 4-bit tokens, read from the end. A token's low two bits
+// give the number of split sides (0 = leaf); a split node has that many plus one children. A
+// leaf's high two bits are its state, where 3 means "3 + the following nibbles", continued
+// while a nibble is 15. Children share their parent's area equally, which is close enough to
+// pick the dominant colour without subdividing the triangle.
+uint32_t PaintedFilament(string_view value) {
+    if (value.empty() || value.size() > 4096) return 0;
+    size_t at = value.size();
+    const auto next = [&]() -> int {
+        if (at == 0) return -1;
+        const char c = value[--at];
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    struct Node { float share; int depth; };
+    Node stack[128];
+    int top = 0;
+    stack[top++] = {1.f, 0};
+    std::array<float, 64> weight{};
+    while (top > 0) {
+        const Node node = stack[--top];
+        const int token = next();
+        if (token < 0) return 0;
+        if (const int splits = token & 3) {
+            if (node.depth >= 24 || top + splits + 1 > int(std::size(stack))) return 0;
+            for (int child = 0; child <= splits; ++child) stack[top++] = {node.share / (splits + 1), node.depth + 1};
+            continue;
+        }
+        uint32_t state = uint32_t(token) >> 2;
+        if (state == 3) {
+            for (;;) {
+                const int add = next();
+                if (add < 0 || state > 1024) return 0;
+                state += uint32_t(add);
+                if (add != 15) break;
+            }
+        }
+        if (state < weight.size()) weight[state] += node.share;
+    }
+    if (at != 0) return 0;   // malformed: tokens left over
+    uint32_t best = 0;
+    for (uint32_t slot = 1; slot < weight.size(); ++slot)
+        if (weight[slot] > 0 && weight[slot] >= weight[best]) best = slot;   // ties go to paint
+    return best;
+}
+
 struct Object {
     std::vector<stl::Point> vertices;
     std::vector<std::array<uint32_t, 3>> triangles;
     std::vector<Component> components;
+    std::vector<FaceProperty> properties;
+    uint32_t group{}, property{NoProperty};
     std::string name;
     bool support{};
 };
@@ -595,6 +664,7 @@ struct ModelFile {
     std::unordered_map<uint32_t, Object> objects;
     std::vector<BuildItem> items;
     std::string unit;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> palette;
     bool color{};
 };
 
@@ -604,11 +674,12 @@ bool IsColorElement(string_view name) {
            name == "pbmetallicdisplayproperties" || name == "pbspeculardisplayproperties";
 }
 
-ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath) {
+ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath, bool loadColors) {
     ModelFile file;
     XmlScanner scanner(xml);
     Tag tag;
     Object* current = nullptr;
+    std::vector<uint32_t>* group = nullptr;
     uint32_t currentId = 0;
     bool inBuild = false;
     while (scanner.Next(tag)) {
@@ -616,6 +687,7 @@ ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath) {
         if (tag.closing) {
             if (name == "object") current = nullptr;
             if (name == "build") inBuild = false;
+            if (name == "basematerials" || name == "colorgroup") group = nullptr;
             continue;
         }
         if (name == "vertex" && current) {
@@ -628,13 +700,31 @@ ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath) {
             current->vertices.push_back(p);
         } else if (name == "triangle" && current) {
             std::array<uint32_t, 3> t{};
+            FaceProperty property;
             ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
                 if (key == "v1") Number(value, t[0]);
                 else if (key == "v2") Number(value, t[1]);
                 else if (key == "v3") Number(value, t[2]);
-                else if (key == "pid" || key == "paint_color" || key == "mmu_segmentation") file.color = true;
+                else if (key == "pid") {
+                    file.color = true;
+                    if (loadColors) Number(value, property.group);
+                } else if (key == "paint_color" || key == "mmu_segmentation") {
+                    file.color = true;
+                    if (loadColors) property.filament = PaintedFilament(value);
+                } else if (loadColors && (key == "p1" || key == "p2" || key == "p3")) {
+                    Number(value, property.indices[key[1] - '1']);
+                }
             });
             current->triangles.push_back(t);
+            // Per-face properties are stored only once a face has any, to save memory on
+            // models without per-face colour.
+            if (loadColors) {
+                auto& properties = current->properties;
+                const bool plain = !property.group && !property.filament && property.indices[0] == NoProperty &&
+                                   property.indices[1] == NoProperty && property.indices[2] == NoProperty;
+                if (!plain && properties.empty()) properties.resize(current->triangles.size() - 1);
+                if (!plain || !properties.empty()) properties.push_back(property);
+            }
         } else if (name == "component" && current) {
             Component c{selfPath};
             ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
@@ -649,7 +739,10 @@ ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath) {
                 if (key == "id") Number(value, currentId);
                 else if (key == "name") object.name = Unescape(value);
                 else if (key == "type") object.support = value == "support" || value == "other";
-                else if (key == "pid") file.color = true;
+                else if (key == "pid") {
+                    file.color = true;
+                    if (loadColors) Number(value, object.group);
+                } else if (key == "pindex" && loadColors) Number(value, object.property);
             });
             current = &(file.objects[currentId] = std::move(object));
             if (tag.selfClosing) current = nullptr;
@@ -667,6 +760,19 @@ ModelFile ParseModelFile(const std::string& xml, const std::string& selfPath) {
             ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
                 if (key == "unit") file.unit = std::string(value);
             });
+        } else if (loadColors && (name == "basematerials" || name == "colorgroup")) {
+            file.color = true;
+            uint32_t id = 0;
+            ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
+                if (key == "id") Number(value, id);
+            });
+            group = id && !tag.selfClosing ? &file.palette[id] : nullptr;
+        } else if (group && (name == "base" || name == "color")) {
+            uint32_t color = 0;
+            ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
+                if (key == "displaycolor" || key == "color") color = DisplayColor(value);
+            });
+            group->push_back(color);
         } else if (IsColorElement(name)) {
             file.color = true;
         }
@@ -684,16 +790,23 @@ std::wstring UnitLabel(string_view unit) {
 }
 
 // Bambu Studio keeps object names and filament colours in Metadata/*.config files.
-std::map<uint32_t, std::string> BambuNames(const Zip& zip) {
-    std::map<uint32_t, std::string> names;
-    if (!zip.Has("Metadata/model_settings.config")) return names;
+struct SlicerObject {
+    std::string name;
+    uint32_t filament{};
+    std::map<uint32_t, uint32_t> parts;
+};
+
+std::map<uint32_t, SlicerObject> SlicerObjects(const Zip& zip, bool loadColors) {
+    std::map<uint32_t, SlicerObject> objects;
+    if (!zip.Has("Metadata/model_settings.config")) return objects;
     const auto xml = zip.Read("Metadata/model_settings.config");
     XmlScanner scanner(xml);
     Tag tag;
     int depth = 0;
-    uint32_t object = 0;
+    uint32_t object = 0, part = 0;
     while (scanner.Next(tag)) {
         if (tag.name == "object" && !tag.closing) {
+            object = 0;
             ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
                 if (key == "id") Number(value, object);
             });
@@ -701,42 +814,76 @@ std::map<uint32_t, std::string> BambuNames(const Zip& zip) {
         } else if (tag.name == "object" && tag.closing) {
             depth = 0;
         } else if (tag.name == "part" && !tag.closing && !tag.selfClosing) {
+            part = 0;
+            if (loadColors) ForEachAttribute(tag.attributes, [&](string_view key, string_view value) {
+                if (key == "id") Number(value, part);
+            });
             ++depth;
         } else if (tag.name == "part" && tag.closing) {
             --depth;
-        } else if (tag.name == "metadata" && depth == 1) {
+        } else if (tag.name == "metadata" && !tag.closing && object && (depth == 1 || (depth == 2 && loadColors))) {
             std::string key, value;
             ForEachAttribute(tag.attributes, [&](string_view k, string_view v) {
                 if (k == "key") key = std::string(v);
                 else if (k == "value") value = Unescape(v);
             });
-            if (key == "name" && !names.count(object)) names[object] = value;
+            if (key == "name" && depth == 1 && objects[object].name.empty()) objects[object].name = value;
+            if (key == "extruder" && loadColors) {
+                uint32_t slot{};
+                if (!Number(value, slot) || !slot) continue;
+                if (depth == 1) objects[object].filament = slot;
+                else if (part) objects[object].parts[part] = slot;
+            }
         }
     }
-    return names;
+    return objects;
 }
 
-bool BambuMultiColor(const Zip& zip) {
-    if (!zip.Has("Metadata/project_settings.config")) return false;
+std::vector<uint32_t> SlicerPalette(const Zip& zip) {
+    std::vector<uint32_t> colors;
+    if (!zip.Has("Metadata/project_settings.config")) return colors;
     const auto json = zip.Read("Metadata/project_settings.config");
     const size_t key = json.find("\"filament_colour\"");
-    if (key == std::string::npos) return false;
+    if (key == std::string::npos) return colors;
     const size_t open = json.find('[', key), close = json.find(']', key);
-    if (open == std::string::npos || close == std::string::npos || close < open) return false;
-    std::set<std::string> colors;
-    for (size_t at = open; (at = json.find('"', at + 1)) < close;) {
+    if (open == std::string::npos || close == std::string::npos || close < open) return colors;
+    for (size_t at = open; colors.size() < 256 && (at = json.find('"', at + 1)) < close;) {
         const size_t end = json.find('"', at + 1);
         if (end == std::string::npos || end > close) break;
-        colors.insert(Lower(string_view(json).substr(at + 1, end - at - 1)));
+        colors.push_back(DisplayColor(string_view(json).substr(at + 1, end - at - 1)));
         at = end;
     }
-    return colors.size() > 1;
+    return colors;
 }
 
-Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked) {
+std::array<uint32_t, 3> FaceColors(const ModelFile& file, const Object& object, const FaceProperty& face,
+                                   uint32_t objectFilament, const std::vector<uint32_t>& filaments) {
+    const auto filament = [&](uint32_t slot) -> uint32_t {
+        return slot > 0 && slot <= filaments.size() ? filaments[slot - 1] : 0;
+    };
+    if (const uint32_t painted = filament(face.filament)) return {painted, painted, painted};
+    const uint32_t fallback = filament(objectFilament);
+    const bool useFace = face.indices[0] != NoProperty;
+    const auto palette = file.palette.find(useFace && face.group ? face.group : object.group);
+    if (palette == file.palette.end()) return {fallback, fallback, fallback};
+    const uint32_t first = useFace ? face.indices[0] : object.property;
+    std::array<uint32_t, 3> colors{};
+    for (size_t corner = 0; corner < colors.size(); ++corner) {
+        const uint32_t index = useFace && face.indices[corner] != NoProperty ? face.indices[corner] : first;
+        const uint32_t color = index < palette->second.size() ? palette->second[index] : 0;
+        colors[corner] = color ? color : fallback;
+    }
+    return colors;
+}
+
+Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked, bool loadColors) {
     const Zip zip(bytes, maxUnpacked);
     Model result;
     result.format = L"3MF";
+    const auto entries = zip.Names();
+    result.sliced = std::any_of(entries.begin(), entries.end(), [](const std::string& name) {
+        return name.ends_with(".gcode");
+    });
     // The package relationships name the root model part.
     std::string root = "/3D/3dmodel.model";
     if (zip.Has("_rels/.rels")) {
@@ -754,59 +901,79 @@ Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked) {
         }
     }
     if (!root.starts_with('/')) root.insert(root.begin(), '/');
+    if (result.sliced && !zip.Has(root)) return result;
 
     std::map<std::string, ModelFile> files;
     const auto file = [&](const std::string& path) -> ModelFile& {
         const std::string key = Lower(path);
         auto found = files.find(key);
         if (found == files.end()) {
-            found = files.emplace(key, ParseModelFile(zip.Read(path), path)).first;
+            found = files.emplace(key, ParseModelFile(zip.Read(path), path, loadColors)).first;
             result.hasColor = result.hasColor || found->second.color;
         }
         return found->second;
     };
     const ModelFile& main = file(root);
     result.unit = UnitLabel(main.unit);
-    const auto bambuNames = BambuNames(zip);
-    result.hasColor = result.hasColor || BambuMultiColor(zip);
+    const auto slicerObjects = SlicerObjects(zip, loadColors);
+    const auto filaments = loadColors || !result.hasColor ? SlicerPalette(zip) : std::vector<uint32_t>{};
+    result.hasColor = result.hasColor || std::any_of(filaments.begin(), filaments.end(), [](uint32_t color) { return color != 0; });
     // Texture or colour resources anywhere in the package also count.
-    for (const auto& name : zip.Names()) {
+    for (const auto& name : entries) {
         if (name.starts_with("3d/textures/") || name.starts_with("3d/texture/")) result.hasColor = true;
     }
 
-    std::function<void(const std::string&, uint32_t, const Affine&, int)> emit =
-        [&](const std::string& path, uint32_t id, const Affine& transform, int depth) {
+    std::function<void(const std::string&, uint32_t, const Affine&, int, const SlicerObject*, uint32_t)> emit =
+        [&](const std::string& path, uint32_t id, const Affine& transform, int depth,
+            const SlicerObject* slicer, uint32_t slot) {
             if (depth > 32) Fail("3MF 元件巢狀層數過深。");
             ModelFile& owner = file(path);
             const auto found = owner.objects.find(id);
             if (found == owner.objects.end()) Fail("3MF 參照了不存在的物件。");
             const Object& object = found->second;
             if (object.support) return;
-            for (const auto& t : object.triangles) {
+            if (slicer && depth > 0) {
+                if (const auto part = slicer->parts.find(id); part != slicer->parts.end()) slot = part->second;
+            }
+            for (size_t i = 0; i < object.triangles.size(); ++i) {
+                const auto& t = object.triangles[i];
                 if (t[0] >= object.vertices.size() || t[1] >= object.vertices.size() || t[2] >= object.vertices.size())
                     Fail("3MF 三角面參照了不存在的頂點。");
                 AddTriangle(result.mesh, transform.Apply(object.vertices[t[0]]), transform.Apply(object.vertices[t[1]]),
                             transform.Apply(object.vertices[t[2]]));
+                if (loadColors) {
+                    static const FaceProperty plain;
+                    const auto& face = i < object.properties.size() ? object.properties[i] : plain;
+                    const auto colors = FaceColors(owner, object, face, slot, filaments);
+                    auto& meshColors = result.mesh.colors;
+                    if (meshColors.empty() && (colors[0] || colors[1] || colors[2]))
+                        meshColors.resize(result.mesh.triangles.size() - 1);
+                    if (!meshColors.empty() || colors[0] || colors[1] || colors[2]) meshColors.push_back(colors);
+                }
             }
             for (const auto& c : object.components)
-                emit(c.path.empty() ? path : c.path, c.id, c.transform.Then(transform), depth + 1);
+                emit(c.path.empty() ? path : c.path, c.id, c.transform.Then(transform), depth + 1, slicer, slot);
         };
 
     std::map<std::string, int> seen;
     for (const auto& item : main.items) {
         const size_t first = result.mesh.triangles.size();
         const std::string path = item.path.empty() ? root : item.path;
-        emit(path, item.id, item.transform, 0);
+        const auto settings = slicerObjects.find(item.id);
+        const SlicerObject* slicer = settings != slicerObjects.end() ? &settings->second : nullptr;
+        const uint32_t slot = slicer && slicer->filament ? slicer->filament : 1;
+        emit(path, item.id, item.transform, 0, slicer, slot);
         const size_t count = result.mesh.triangles.size() - first;
         if (!count) continue;
         std::string name;
-        if (const auto found = file(path).objects.find(item.id); found != file(path).objects.end()) name = found->second.name;
-        if (name.empty()) if (const auto b = bambuNames.find(item.id); b != bambuNames.end()) name = b->second;
+        const auto& objects = file(path).objects;
+        if (const auto found = objects.find(item.id); found != objects.end()) name = found->second.name;
+        if (name.empty() && slicer) name = slicer->name;
         std::wstring label = name.empty() ? L"物件 " + std::to_wstring(result.parts.size() + 1) : Widen(name);
         if (const int n = ++seen[name]; n > 1 && !name.empty()) label += L" (" + std::to_wstring(n) + L")";
         result.parts.push_back({label, first, count});
     }
-    if (result.mesh.triangles.empty()) Fail("這個 3MF 沒有可顯示的模型。");
+    if (result.mesh.triangles.empty() && !result.sliced) Fail("這個 3MF 沒有可顯示的模型。");
     return result;
 }
 
@@ -1095,7 +1262,8 @@ std::string ReadFirstPlateImage(IStream& stream, unsigned requested) {
     return {};
 }
 
-Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUnpacked, stl::Limits limits) {
+Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUnpacked, stl::Limits limits,
+           bool loadColors) {
     if (bytes.empty()) throw std::runtime_error("這個檔案是空的。");
     if (bytes.size() > limits.bytes) throw stl::TooLarge("檔案超過大小上限。", 0, bytes.size());
     struct LimitScope {
@@ -1116,8 +1284,9 @@ Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUn
                          (start.starts_with("v ") || start.find("\nv ") != string_view::npos);
         ext = head.starts_with("PK\x03\x04") ? "3mf" : head.starts_with("ply") ? "ply" : obj ? "obj" : "stl";
     }
-    Model result = ext == "3mf" ? Load3mf(bytes, maxUnpacked) : ext == "obj" ? LoadObj(bytes) : ext == "ply" ? LoadPly(bytes)
+    Model result = ext == "3mf" ? Load3mf(bytes, maxUnpacked, loadColors) : ext == "obj" ? LoadObj(bytes) : ext == "ply" ? LoadPly(bytes)
                                                                                      : LoadStl(bytes, limits);
+    if (result.sliced && result.mesh.triangles.empty()) return result;
     if (result.format != L"STL") stl::Normalize(result.mesh);
     if (result.parts.empty()) result.parts.push_back({L"模型", 0, result.mesh.triangles.size()});
     const auto& mesh = result.mesh;

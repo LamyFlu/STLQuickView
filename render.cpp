@@ -1,57 +1,95 @@
 #include "render.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace render {
-void ViewMatrices(const stl::View& view, int width, int height, float rotation[4][4], float transform[4][4]) {
+namespace {
+void Multiply(const double a[4][4], const double b[4][4], double out[4][4]) {
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            double sum = 0;
+            for (int k = 0; k < 4; ++k) sum += a[i][k] * b[k][j];
+            out[i][j] = sum;
+        }
+}
+
+void Store(const double in[4][4], float out[4][4]) {
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) out[i][j] = float(in[i][j]);
+}
+}
+
+Matrices SceneMatrices(const Scene& scene) {
+    const auto& view = scene.view;
     const double cy = std::cos(view.yaw), sy = std::sin(view.yaw);
     const double cp = std::cos(view.pitch), sp = std::sin(view.pitch);
     // eye = (cy x - sy y,  sp (sy x + cy y) + cp z,  -cp (sy x + cy y) + sp z)
-    const double r[4][4] = {
+    const double rotation[4][4] = {
         {cy, sp * sy, -cp * sy, 0},
         {-sy, sp * cy, -cp * cy, 0},
         {0, cp, sp, 0},
         {0, 0, 0, 1}};
-    // Orthographic: one model unit spans 0.89 * min(width, height) * zoom pixels; depth maps
-    // eye z in [2, -2] (near to far) onto [0, 1].
-    const double unit = 0.89 * std::max(1, std::min(width, height)) * view.zoom;
-    const double sx = 2 * unit / std::max(1, width), syy = 2 * unit / std::max(1, height);
-    const double p[4][4] = {
-        {sx, 0, 0, 0},
-        {0, syy, 0, 0},
-        {0, 0, -0.25, 0},
-        {2 * view.panX, -2 * view.panY, 0.5, 1}};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            rotation[i][j] = float(r[i][j]);
-            double sum = 0;
-            for (int k = 0; k < 4; ++k) sum += r[i][k] * p[k][j];
-            transform[i][j] = float(sum);
-        }
-    }
-}
-
-void SceneMatrices(const Scene& scene, float rotation[4][4], float transform[4][4]) {
-    float view[4][4];
-    ViewMatrices(scene.view, scene.width, scene.height, rotation, view);
-    // Placement rows (row vectors): scale on the diagonal, -offset * scale as translation.
-    const float s = scene.scale;
-    const float place[4][4] = {
+    // Placement p' = (p - offset) * scale, then the camera pulled back along z.
+    const double s = scene.scale;
+    const double distance = scene.perspective ? stl::CameraDistance(view.zoom) : 3.0;
+    const double place[4][4] = {
         {s, 0, 0, 0},
         {0, s, 0, 0},
         {0, 0, s, 0},
         {-scene.offset.x * s, -scene.offset.y * s, -scene.offset.z * s, 1}};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            float sum = 0;
-            for (int k = 0; k < 4; ++k) sum += place[i][k] * view[k][j];
-            transform[i][j] = sum;
-        }
+    double turned[4][4], modelView[4][4];
+    Multiply(place, rotation, turned);
+    std::memcpy(modelView, turned, sizeof(turned));
+    modelView[3][2] -= distance;
+
+    // One model unit at the model centre spans 0.89 * min(width, height) * zoom pixels in both
+    // modes; pan shifts the image in normalised device units.
+    const int width = std::max(1, scene.width), height = std::max(1, scene.height);
+    const double unit = 0.89 * std::min(width, height) * view.zoom;
+    const double sx = 2 * unit / width, syy = 2 * unit / height;
+    const double px = 2 * view.panX, py = -2 * view.panY;
+    double projection[4][4]{};
+    if (scene.perspective) {
+        // Depth covers 2 units either side of the centre, as the orthographic view does.
+        const double nearest = std::max(0.05, distance - 2), farthest = distance + 2;
+        const double a = farthest / (farthest - nearest), b = -farthest * nearest / (farthest - nearest);
+        projection[0][0] = sx * distance;
+        projection[1][1] = syy * distance;
+        projection[2][0] = -px;        // pan: x_clip += px * w with w = -z
+        projection[2][1] = -py;
+        projection[2][2] = -a;
+        projection[2][3] = -1;
+        projection[3][2] = b;
+    } else {
+        // Eye z in [-distance + 2, -distance - 2] (near to far) maps onto [0, 1].
+        projection[0][0] = sx;
+        projection[1][1] = syy;
+        projection[2][2] = -0.25;
+        projection[3][0] = px;
+        projection[3][1] = py;
+        projection[3][2] = (2 - distance) * 0.25;
+        projection[3][3] = 1;
     }
+    double transform[4][4];
+    Multiply(modelView, projection, transform);
+    Matrices out;
+    Store(rotation, out.rotation);
+    Store(modelView, out.modelView);
+    Store(projection, out.projection);
+    Store(transform, out.transform);
+    return out;
 }
 
-void Project(const float m[4][4], stl::Point p, float clip[3]) {
-    for (int j = 0; j < 3; ++j) clip[j] = p.x * m[0][j] + p.y * m[1][j] + p.z * m[2][j] + m[3][j];
+bool Project(const float m[4][4], stl::Point p, float ndc[3]) {
+    float clip[4];
+    for (int j = 0; j < 4; ++j) clip[j] = p.x * m[0][j] + p.y * m[1][j] + p.z * m[2][j] + m[3][j];
+    if (clip[3] <= 1e-6f) {
+        ndc[0] = ndc[1] = ndc[2] = 0;
+        return false;
+    }
+    for (int j = 0; j < 3; ++j) ndc[j] = clip[j] / clip[3];
+    return true;
 }
 
 void Backdrop(COLORREF background, float top[3], float bottom[3]) {

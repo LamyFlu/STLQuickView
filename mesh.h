@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -33,6 +34,8 @@ struct Point { float x, y, z; };
 struct Triangle { Point a, b, c; };
 struct Mesh {
     std::vector<Triangle> triangles;
+    // Optional per-corner RGB in COLORREF order. Zero uses the viewer's model colour.
+    std::vector<std::array<uint32_t, 3>> colors;
     double width{}, depth{}, height{};
     // Triangles are stored as (file - center) / diameter.
     double center[3]{}, diameter{};
@@ -43,6 +46,21 @@ struct Mesh {
 };
 struct View {
     double yaw = 0.65, pitch = 0.50, zoom = 1, panX = 0, panY = 0;
+};
+// Perspective camera distance from the model centre, in model units (the model has a unit
+// diameter). Like Cura, the camera has a fixed field of view of about 30 degrees across the
+// shorter side, and zooming moves the camera toward the model. Once it reaches the model's
+// bounding sphere, zoom narrows the field of view instead so the camera never ends up inside.
+// The apparent size at the model centre always matches the orthographic view at the same zoom.
+inline double CameraDistance(double zoom) {
+    const double distance = 2.1 / (zoom > 0 ? zoom : 1);
+    return distance < 0.62 ? 0.62 : distance;
+}
+// How Render projects and places the mesh: p' = (p - offset) * scale before the view.
+struct Camera {
+    bool perspective{};
+    Point offset{};
+    float scale = 1;
 };
 struct Palette {
     COLORREF background = RGB(18, 26, 40);
@@ -67,7 +85,7 @@ Palette ReadPalette();
 // transparent: background pixels get alpha 0, model pixels are opaque (premultiplied ARGB).
 Frame Render(const Mesh& mesh, int width, int height, const View& view,
              size_t faceBudget, uint64_t pixelBudget, Palette palette = {}, bool transparent = false,
-             size_t first = 0, size_t count = SIZE_MAX);
+             size_t first = 0, size_t count = SIZE_MAX, Camera camera = {});
 // Adjusts zoom and pan so the projected model fills `fill` (0..1) of a square frame.
 View FitView(const Mesh& mesh, View view, double fill);
 // Box-filters a frame rendered at `factor` times the output size.

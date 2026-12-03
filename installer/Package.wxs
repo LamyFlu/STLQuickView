@@ -3,7 +3,7 @@
          ProductCode is generated per build, so every MSI is a major upgrade of the last one. -->
     <Package Name="STL Quick View" Manufacturer="STL Quick View" Version="$(Version)"
              UpgradeCode="{01BC6F1E-C6C7-480A-BBFF-B5C10C17F20E}"
-             Scope="perUser" Language="1028" Codepage="65001">
+             Scope="perUserOrMachine" Language="1028" Codepage="65001">
         <!-- Installing over an older or the same version replaces it in place; downgrades are refused. -->
         <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
                       DowngradeErrorMessage="此電腦已安裝較新版的 STL Quick View。若要改裝這個版本，請先在 Windows 設定移除目前的版本。" />
@@ -66,28 +66,59 @@
             <RegistrySearch Id="ExistingUser3mfThumbnail" Root="HKCU" Key="$(PlateThumbnailBinding)"
                             Type="raw" Bitness="always64" />
         </Property>
-        <!-- Install location: chosen on the welcome page for a new install, remembered for upgrades. -->
+        <!-- Install scope. The package is dual-purpose: per-user by default (no admin rights), or
+             for all users (ALLUSERS=1, Windows asks for administrator rights). A new install picks
+             it on the welcome page; an upgrade keeps the scope of the installed version. -->
+        <Property Id="QV_SCOPE" Value="user" />
+        <Property Id="PREVIOUS_MACHINE_INSTALL">
+            <RegistrySearch Id="PreviousMachineInstall" Root="HKLM" Key="Software\StlQuickView\Installer"
+                            Name="Engine" Type="raw" Bitness="always64" />
+        </Property>
+        <!-- An all-users install found: switch to that context before looking for related products,
+             so the upgrade finds and replaces it. -->
+        <SetProperty Id="ALLUSERS" Value="1" After="AppSearch" Sequence="both" Condition="PREVIOUS_MACHINE_INSTALL" />
+        <InstallUISequence>
+            <FindRelatedProducts After="SetALLUSERS" />
+        </InstallUISequence>
+        <InstallExecuteSequence>
+            <FindRelatedProducts After="SetALLUSERS" />
+        </InstallExecuteSequence>
+        <!-- Install location: chosen on the welcome page for a new install, remembered for upgrades
+             (the all-users location wins when both exist). -->
         <Property Id="INSTALLFOLDER">
             <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\StlQuickView\Installer"
                             Name="InstallFolder" Type="raw" Bitness="always64" />
+            <RegistrySearch Id="PreviousMachineInstallFolder" Root="HKLM" Key="Software\StlQuickView\Installer"
+                            Name="InstallFolder" Type="raw" Bitness="always64" />
         </Property>
+        <!-- Default folders for the two choices on the welcome page. Program Files is taken from the
+             environment because the dialog runs in the per-user context, where Windows Installer
+             maps ProgramFiles64Folder to the user's own Programs folder. -->
+        <SetDirectory Id="MACHINEFOLDER" Value="[%ProgramW6432]\STL Quick View\" Sequence="ui" />
+        <!-- A silent all-users install (msiexec /i ... ALLUSERS=1) also goes to Program Files. -->
+        <SetProperty Id="INSTALLFOLDER" Value="[%ProgramW6432]\STL Quick View\" Sequence="execute"
+                     Before="CostInitialize" Condition="ALLUSERS = 1 AND NOT INSTALLFOLDER" />
         <Launch Condition='Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTING_PREVIEW_SERVER'
                 Message="請先以原先的 Setup.ps1 加上 -Uninstall 移除舊版檔案總管整合，再執行 MSI。" />
         <Launch Condition='Installed OR WIX_UPGRADE_DETECTED OR (NOT EXISTING_USER_STL_PREVIEW AND NOT EXISTING_MACHINE_STL_PREVIEW)'
                 Message="已有其他 STL 檔案總管預覽擴充。請先停用原有擴充，再安裝 STL Quick View。" />
 
+        <StandardDirectory Id="ProgramFiles64Folder">
+            <Directory Id="MACHINEFOLDER" Name="STL Quick View" />
+        </StandardDirectory>
         <StandardDirectory Id="LocalAppDataFolder">
+                <Directory Id="USERFOLDER" Name="STL Quick View" />
                 <Directory Id="INSTALLFOLDER" Name="STL Quick View">
                     <Component Id="Viewer" Guid="{228ACB03-58BE-4CAE-AB58-2DF2BF31AF58}">
                         <File Id="ViewerExe" Source="dist\StlQuickView.exe" />
                         <Shortcut Id="ViewerShortcut" Directory="ProgramMenuFolder" Name="STL Quick View"
                                   Description="快速檢視 STL 3D 模型" Target="[#ViewerExe]" WorkingDirectory="INSTALLFOLDER" />
                         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
-                        <RegistryValue Root="HKCU" Key="Software\StlQuickView\Installer"
+                        <RegistryValue Root="HKMU" Key="Software\StlQuickView\Installer"
                                        Name="Engine" Value="MSI" Type="string" KeyPath="yes" />
-                        <RegistryValue Root="HKCU" Key="Software\StlQuickView\Installer"
+                        <RegistryValue Root="HKMU" Key="Software\StlQuickView\Installer"
                                        Name="InstallFolder" Value="[INSTALLFOLDER]" Type="string" />
-                        <RegistryKey Root="HKCU" Key="Software\Classes\$(ProgId)">
+                        <RegistryKey Root="HKMU" Key="Software\Classes\$(ProgId)">
                             <RegistryValue Value="STL 3D 模型" Type="string" />
                             <RegistryValue Key="DefaultIcon" Value="&quot;[#ViewerExe]&quot;,0" Type="string" />
                             <RegistryValue Key="shell\open\command" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" Type="string" />
@@ -97,24 +128,21 @@
                             <RegistryValue Name="Treatment" Value="0" Type="integer" />
                             <RegistryValue Name="TypeOverlay" Value="" Type="string" />
                         </RegistryKey>
-                        <!-- Prefer the high-performance GPU on hybrid-graphics PCs (Settings > Display > Graphics). -->
-                        <RegistryValue Root="HKCU" Key="Software\Microsoft\DirectX\UserGpuPreferences"
-                                       Name="[#ViewerExe]" Value="GpuPreference=2;" Type="string" />
-                        <RegistryValue Root="HKCU" Key="Software\Classes\.stl\OpenWithProgids"
+                        <RegistryValue Root="HKMU" Key="Software\Classes\.stl\OpenWithProgids"
                                        Name="$(ProgId)" Type="string" Value="" />
                         <!-- 3MF, OBJ and PLY share the viewer association. The 3MF thumbnail is registered separately. -->
-                        <RegistryKey Root="HKCU" Key="Software\Classes\$(MeshProgId)">
+                        <RegistryKey Root="HKMU" Key="Software\Classes\$(MeshProgId)">
                             <RegistryValue Value="3D 模型" Type="string" />
                             <RegistryValue Key="DefaultIcon" Value="&quot;[#ViewerExe]&quot;,0" Type="string" />
                             <RegistryValue Key="shell\open\command" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" Type="string" />
                         </RegistryKey>
-                        <RegistryValue Root="HKCU" Key="Software\Classes\.3mf\OpenWithProgids"
+                        <RegistryValue Root="HKMU" Key="Software\Classes\.3mf\OpenWithProgids"
                                        Name="$(MeshProgId)" Type="string" Value="" />
-                        <RegistryValue Root="HKCU" Key="Software\Classes\.obj\OpenWithProgids"
+                        <RegistryValue Root="HKMU" Key="Software\Classes\.obj\OpenWithProgids"
                                        Name="$(MeshProgId)" Type="string" Value="" />
-                        <RegistryValue Root="HKCU" Key="Software\Classes\.ply\OpenWithProgids"
+                        <RegistryValue Root="HKMU" Key="Software\Classes\.ply\OpenWithProgids"
                                        Name="$(MeshProgId)" Type="string" Value="" />
-                        <RegistryKey Root="HKCU" Key="$(Capabilities)">
+                        <RegistryKey Root="HKMU" Key="$(Capabilities)">
                             <RegistryValue Name="ApplicationName" Value="STL Quick View" Type="string" />
                             <RegistryValue Name="ApplicationDescription" Value="快速檢視 STL、3MF、OBJ、PLY 3D 模型。" Type="string" />
                             <RegistryValue Key="FileAssociations" Name=".stl" Value="$(ProgId)" Type="string" />
@@ -122,54 +150,66 @@
                             <RegistryValue Key="FileAssociations" Name=".obj" Value="$(MeshProgId)" Type="string" />
                             <RegistryValue Key="FileAssociations" Name=".ply" Value="$(MeshProgId)" Type="string" />
                         </RegistryKey>
-                        <RegistryValue Root="HKCU" Key="Software\RegisteredApplications"
+                        <RegistryValue Root="HKMU" Key="Software\RegisteredApplications"
                                        Name="STL Quick View" Value="$(Capabilities)" Type="string" />
+                    </Component>
+                    <!-- Prefer the high-performance GPU on hybrid-graphics PCs (Settings > Display > Graphics).
+                         Windows keeps this per user only; the viewer also asks DXGI for that GPU itself. -->
+                    <Component Id="GpuPreference" Guid="{5F0B7D2E-93A4-4C61-8E2F-1B6D4A9C7E05}"
+                               Condition="NOT (ALLUSERS = 1)">
+                        <RegistryValue Root="HKCU" Key="Software\Microsoft\DirectX\UserGpuPreferences"
+                                       Name="[INSTALLFOLDER]StlQuickView.exe" Value="GpuPreference=2;" Type="string" KeyPath="yes" />
                     </Component>
                     <Component Id="LicenseDocuments" Guid="{43E4BB60-CE36-4448-8502-64F5917DB191}">
                         <File Id="ProjectLicense" Name="LICENSE.txt" Source="LICENSE" />
                         <File Id="ThirdPartyNotices" Source="THIRD_PARTY_NOTICES.md" />
-                        <RegistryValue Root="HKCU" Key="Software\StlQuickView\Installer"
+                        <RegistryValue Root="HKMU" Key="Software\StlQuickView\Installer"
                                        Name="LicenseDocuments" Value="1" Type="integer" KeyPath="yes" />
                     </Component>
                     <Component Id="ExplorerPreview" Guid="{9B8FF978-62B3-464E-AA3A-A83CF4B802E7}">
                         <File Id="ShellDll" Source="dist\$(ShellDllName)" />
-                        <RegistryValue Root="HKCU" Key="$(PreviewServer)" Value="[#ShellDll]" Type="string" KeyPath="yes" />
-                        <RegistryValue Root="HKCU" Key="$(PreviewServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
-                        <RegistryKey Root="HKCU" Key="Software\Classes\CLSID\$(Preview)">
+                        <RegistryValue Root="HKMU" Key="$(PreviewServer)" Value="[#ShellDll]" Type="string" KeyPath="yes" />
+                        <RegistryValue Root="HKMU" Key="$(PreviewServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
+                        <RegistryKey Root="HKMU" Key="Software\Classes\CLSID\$(Preview)">
                             <RegistryValue Value="STL Quick View Preview" Type="string" />
                             <RegistryValue Name="AppID" Value="$(PreviewHost)" Type="string" />
                         </RegistryKey>
-                        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\PreviewHandlers"
+                        <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\PreviewHandlers"
                                        Name="$(Preview)" Value="STL Quick View Preview" Type="string" />
-                        <RegistryValue Root="HKCU" Key="$(PreviewBinding)" Value="$(Preview)" Type="string" />
+                        <RegistryValue Root="HKMU" Key="$(PreviewBinding)" Value="$(Preview)" Type="string" />
                     </Component>
                     <Component Id="ExplorerThumbnail" Guid="{3E0C2B57-8D51-4E7A-9C1B-6F2A4D8E7B31}">
-                        <RegistryValue Root="HKCU" Key="$(ThumbnailServer)" Value="[INSTALLFOLDER]$(ShellDllName)" Type="string" KeyPath="yes" />
-                        <RegistryValue Root="HKCU" Key="$(ThumbnailServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
-                        <RegistryValue Root="HKCU" Key="Software\Classes\CLSID\$(Thumbnail)" Value="STL Quick View Thumbnail" Type="string" />
-                        <RegistryKey Root="HKCU" Key="Software\Classes\SystemFileAssociations\.stl">
+                        <RegistryValue Root="HKMU" Key="$(ThumbnailServer)" Value="[INSTALLFOLDER]$(ShellDllName)" Type="string" KeyPath="yes" />
+                        <RegistryValue Root="HKMU" Key="$(ThumbnailServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
+                        <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\$(Thumbnail)" Value="STL Quick View Thumbnail" Type="string" />
+                        <RegistryKey Root="HKMU" Key="Software\Classes\SystemFileAssociations\.stl">
                             <RegistryValue Key="ShellEx\$(ThumbnailType)" Value="$(Thumbnail)" Type="string" />
                             <RegistryValue Name="Treatment" Value="0" Type="integer" />
                             <RegistryValue Name="TypeOverlay" Value="" Type="string" />
                         </RegistryKey>
                     </Component>
-                    <Component Id="ExplorerPlateThumbnail" Guid="{E268F88B-CA31-47B9-9AC4-12E9487840F7}"
-                               Condition='NOT EXISTING_USER_3MF_THUMBNAIL OR EXISTING_USER_3MF_THUMBNAIL ~= "$(PlateThumbnail)"'>
-                        <RegistryValue Root="HKCU" Key="$(PlateThumbnailServer)" Value="[INSTALLFOLDER]$(ShellDllName)" Type="string" KeyPath="yes" />
-                        <RegistryValue Root="HKCU" Key="$(PlateThumbnailServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
-                        <RegistryValue Root="HKCU" Key="Software\Classes\CLSID\$(PlateThumbnail)" Value="STL Quick View 3MF Plate Thumbnail" Type="string" />
-                        <RegistryValue Root="HKCU" Key="$(PlateThumbnailBinding)" Value="$(PlateThumbnail)" Type="string" />
+                    <Component Id="ExplorerPlateThumbnail" Guid="{E268F88B-CA31-47B9-9AC4-12E9487840F7}">
+                        <RegistryValue Root="HKMU" Key="$(PlateThumbnailServer)" Value="[INSTALLFOLDER]$(ShellDllName)" Type="string" KeyPath="yes" />
+                        <RegistryValue Root="HKMU" Key="$(PlateThumbnailServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
+                        <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\$(PlateThumbnail)" Value="STL Quick View 3MF Plate Thumbnail" Type="string" />
+                    </Component>
+                    <!-- Extension-level bindings (3MF thumbnail, 3MF/OBJ/PLY preview). Per user they go to
+                         HKCU when free or ours. For all users, the ClaimMachineBindings action sets them
+                         in HKLM, replacing only Windows' own 3D viewer, and restores it on uninstall. -->
+                    <Component Id="PlateThumbnail3mf" Guid="{2C7E9A41-6D3B-4F85-A0E2-9B5C1D8F3A76}"
+                               Condition='NOT (ALLUSERS = 1) AND (NOT EXISTING_USER_3MF_THUMBNAIL OR EXISTING_USER_3MF_THUMBNAIL ~= "$(PlateThumbnail)")'>
+                        <RegistryValue Root="HKCU" Key="$(PlateThumbnailBinding)" Value="$(PlateThumbnail)" Type="string" KeyPath="yes" />
                     </Component>
                     <Component Id="Preview3mf" Guid="{6B0E3F2A-51C4-4D8B-9E37-2A1C5F8D9B40}"
-                               Condition='NOT EXISTING_USER_3MF_PREVIEW OR EXISTING_USER_3MF_PREVIEW ~= "$(Preview)"'>
+                               Condition='NOT (ALLUSERS = 1) AND (NOT EXISTING_USER_3MF_PREVIEW OR EXISTING_USER_3MF_PREVIEW ~= "$(Preview)")'>
                         <RegistryValue Root="HKCU" Key="$(Preview3mfBinding)" Value="$(Preview)" Type="string" KeyPath="yes" />
                     </Component>
                     <Component Id="PreviewObj" Guid="{0D7A2C19-8E45-4F36-B1A2-7C9E3D5F1A62}"
-                               Condition='NOT EXISTING_USER_OBJ_PREVIEW OR EXISTING_USER_OBJ_PREVIEW ~= "$(Preview)"'>
+                               Condition='NOT (ALLUSERS = 1) AND (NOT EXISTING_USER_OBJ_PREVIEW OR EXISTING_USER_OBJ_PREVIEW ~= "$(Preview)")'>
                         <RegistryValue Root="HKCU" Key="$(PreviewObjBinding)" Value="$(Preview)" Type="string" KeyPath="yes" />
                     </Component>
                     <Component Id="PreviewPly" Guid="{A4C81E5D-3B27-4F9A-8D16-5E2B7C4A9F83}"
-                               Condition='NOT EXISTING_USER_PLY_PREVIEW OR EXISTING_USER_PLY_PREVIEW ~= "$(Preview)"'>
+                               Condition='NOT (ALLUSERS = 1) AND (NOT EXISTING_USER_PLY_PREVIEW OR EXISTING_USER_PLY_PREVIEW ~= "$(Preview)")'>
                         <RegistryValue Root="HKCU" Key="$(PreviewPlyBinding)" Value="$(Preview)" Type="string" KeyPath="yes" />
                     </Component>
                 </Directory>
@@ -178,6 +218,8 @@
 
         <Feature Id="Complete" Title="STL Quick View" Level="1">
             <ComponentRef Id="Viewer" />
+            <ComponentRef Id="GpuPreference" />
+            <ComponentRef Id="PlateThumbnail3mf" />
             <ComponentRef Id="LicenseDocuments" />
             <ComponentRef Id="ExplorerPreview" />
             <ComponentRef Id="ExplorerThumbnail" />
@@ -190,7 +232,25 @@
         <Binary Id="InstallerActions" SourceFile="build\StlQuickViewInstallerActions.dll" />
         <CustomAction Id="NotifyExplorer" BinaryRef="InstallerActions" DllEntry="NotifyExplorer" Return="ignore" />
         <CustomAction Id="OpenDefaultApps" BinaryRef="InstallerActions" DllEntry="OpenDefaultApps" Return="ignore" />
+        <!-- Programs that keep the files open (the viewer, the preview host, the thumbnail
+             surrogate) are closed before files are replaced, so updates do not need a restart.
+             Explorer is never closed. -->
+        <CustomAction Id="CloseRunningAppsUi" BinaryRef="InstallerActions" DllEntry="CloseRunningAppsUi" Return="ignore" />
+        <CustomAction Id="CloseRunningApps" BinaryRef="InstallerActions" DllEntry="CloseRunningApps" Return="ignore" />
+        <SetProperty Id="CloseRunningAppsElevated" Value="[INSTALLFOLDER]" Before="CloseRunningAppsElevated" Sequence="execute" />
+        <CustomAction Id="CloseRunningAppsElevated" BinaryRef="InstallerActions" DllEntry="CloseRunningAppsElevated"
+                      Execute="deferred" Impersonate="no" Return="ignore" />
+        <SetProperty Id="ClaimMachineBindings" Value="[ALLUSERS]" Before="ClaimMachineBindings" Sequence="execute" />
+        <CustomAction Id="ClaimMachineBindings" BinaryRef="InstallerActions" DllEntry="ClaimMachineBindings"
+                      Execute="deferred" Impersonate="no" Return="ignore" />
+        <SetProperty Id="ReleaseMachineBindings" Value="[ALLUSERS]" Before="ReleaseMachineBindings" Sequence="execute" />
+        <CustomAction Id="ReleaseMachineBindings" BinaryRef="InstallerActions" DllEntry="ReleaseMachineBindings"
+                      Execute="deferred" Impersonate="no" Return="ignore" />
         <InstallExecuteSequence>
+            <Custom Action="CloseRunningApps" Before="InstallValidate" Condition="UILevel &lt; 5" />
+            <Custom Action="CloseRunningAppsElevated" After="InstallInitialize" Condition="ALLUSERS = 1" />
+            <Custom Action="ReleaseMachineBindings" Before="InstallFinalize" Condition='REMOVE ~= "ALL"' />
+            <Custom Action="ClaimMachineBindings" Before="InstallFinalize" Condition='NOT REMOVE ~= "ALL"' />
             <Custom Action="NotifyExplorer" After="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE" />
         </InstallExecuteSequence>
 
@@ -200,9 +260,6 @@
             <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft JhengHei UI" Size="12" />
             <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft JhengHei UI" Size="9" Bold="yes" />
             <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
-            <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="已啟用檔案總管的 STL 預覽。按 Alt+P 可開啟預覽窗格。" />
-            <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="開啟 Windows 設定，以套用 STL 圖示與預設開啟程式" />
-            <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
             <DialogRef Id="ErrorDlg" />
             <DialogRef Id="FatalError" />
             <DialogRef Id="FilesInUse" />
@@ -212,7 +269,6 @@
             <DialogRef Id="MaintenanceWelcomeDlg" />
             <DialogRef Id="MaintenanceTypeDlg" />
             <DialogRef Id="VerifyReadyDlg" />
-            <DialogRef Id="ExitDialog" />
             <DialogRef Id="BrowseDlg" />
 
             <Dialog Id="QuickViewWelcome" Width="370" Height="270" Title="[ProductName] 安裝程式">
@@ -222,31 +278,81 @@
                          NoPrefix="yes" Text="{\WixUI_Font_Bigger}[QV_ACTION] STL Quick View" />
                 <Control Id="Version" Type="Text" X="135" Y="46" Width="220" Height="14" Transparent="yes"
                          NoPrefix="yes" Text="版本 [ProductVersion]" />
-                <Control Id="Description" Type="Text" X="135" Y="74" Width="220" Height="40" Transparent="yes"
-                         NoPrefix="yes" Text="安裝會加入 STL 檢視器、檔案總管預覽與模型縮圖，只套用到目前的使用者。" />
-                <Control Id="DefaultAppsDescription" Type="Text" X="135" Y="118" Width="220" Height="40"
-                         Transparent="yes" NoPrefix="yes"
-                         Text="安裝完成後，可在 Windows 設定選用專用圖示及雙擊開啟方式。" />
-                <Control Id="UpgradeDescription" Type="Text" X="135" Y="166" Width="220" Height="40"
-                         Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED"
-                         Text="已偵測到先前安裝的版本，會在原位置直接覆蓋更新，並保留您的顏色設定。" />
-                <!-- New installs only: pick the folder. Per-user install, so it must be writable without admin rights. -->
-                <Control Id="FolderLabel" Type="Text" X="135" Y="160" Width="220" Height="12" Transparent="yes"
-                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED"
-                         Text="安裝位置（需為您可寫入的資料夾）：" />
-                <Control Id="Folder" Type="PathEdit" X="135" Y="175" Width="164" Height="17" Property="INSTALLFOLDER"
-                         HideCondition="WIX_UPGRADE_DETECTED" />
-                <Control Id="Browse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="瀏覽…"
+                <Control Id="Description" Type="Text" X="135" Y="72" Width="220" Height="28" Transparent="yes"
+                         NoPrefix="yes" Text="安裝會加入 STL 檢視器、檔案總管預覽與模型縮圖。" />
+                <!-- New installs: who it is for, and where. -->
+                <Control Id="ScopeLabel" Type="Text" X="135" Y="100" Width="220" Height="12" Transparent="yes"
+                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="安裝對象：" />
+                <Control Id="Scope" Type="RadioButtonGroup" X="135" Y="114" Width="220" Height="36" Property="QV_SCOPE"
                          HideCondition="WIX_UPGRADE_DETECTED">
-                    <Publish Property="_BrowseProperty" Value="INSTALLFOLDER" Order="1" />
+                    <RadioButtonGroup Property="QV_SCOPE">
+                        <RadioButton Value="user" X="0" Y="0" Width="220" Height="16" Text="只為我安裝（不需系統管理員權限）" />
+                        <RadioButton Value="machine" X="0" Y="18" Width="220" Height="16" Text="為這台電腦的所有使用者安裝（需系統管理員權限）" />
+                    </RadioButtonGroup>
+                </Control>
+                <Control Id="FolderLabel" Type="Text" X="135" Y="160" Width="220" Height="12" Transparent="yes"
+                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="安裝位置：" />
+                <Control Id="UserFolder" Type="PathEdit" X="135" Y="175" Width="164" Height="17" Property="USERFOLDER"
+                         HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE = "machine"'
+                         ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"' />
+                <Control Id="UserBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="瀏覽…"
+                         HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE = "machine"'
+                         ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"'>
+                    <Publish Property="_BrowseProperty" Value="USERFOLDER" Order="1" />
                     <Publish Event="SpawnDialog" Value="BrowseDlg" Order="2" />
                 </Control>
+                <Control Id="MachineFolder" Type="PathEdit" X="135" Y="175" Width="164" Height="17" Property="MACHINEFOLDER"
+                         Hidden="yes" ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"'
+                         HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE &lt;&gt; "machine"' />
+                <Control Id="MachineBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="瀏覽…"
+                         Hidden="yes" ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"'
+                         HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE &lt;&gt; "machine"'>
+                    <Publish Property="_BrowseProperty" Value="MACHINEFOLDER" Order="1" />
+                    <Publish Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+                </Control>
+                <Control Id="FolderNote" Type="Text" X="135" Y="196" Width="220" Height="24" Transparent="yes"
+                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED"
+                         Text="使用中的程式（檢視器、檔案總管預覽）會在安裝時自動關閉。" />
+                <!-- Upgrades keep the folder and the scope. -->
+                <Control Id="DefaultAppsDescription" Type="Text" X="135" Y="104" Width="220" Height="28"
+                         Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED"
+                         Text="安裝完成後，可在 Windows 設定選用專用圖示及雙擊開啟方式。" />
+                <Control Id="UpgradeDescription" Type="Text" X="135" Y="136" Width="220" Height="40"
+                         Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED"
+                         Text="已偵測到先前安裝的版本，會在原位置直接覆蓋更新，並保留您的顏色設定。使用中的程式會自動關閉。" />
+                <Control Id="UpgradeMachine" Type="Text" X="135" Y="180" Width="220" Height="28"
+                         Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED AND ALLUSERS = 1"
+                         Text="目前為所有使用者安裝，更新時需要系統管理員權限。" />
+                <Control Id="UpgradeUser" Type="Text" X="135" Y="180" Width="220" Height="40"
+                         Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED AND NOT (ALLUSERS = 1)"
+                         Text="目前只為您安裝。若要改為所有使用者安裝，請先在 Windows 設定移除目前版本再安裝。" />
                 <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <!-- Two identical buttons: the one with the UAC shield shows when the install needs
+                     administrator rights (all users), the plain one otherwise. -->
                 <Control Id="Install" Type="PushButton" X="226" Y="243" Width="60" Height="18"
-                         Default="yes" Text="[QV_ACTION]">
-                    <!-- Applies (and validates) the typed or browsed folder before installing. -->
-                    <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="1" Condition="NOT WIX_UPGRADE_DETECTED" />
-                    <Publish Event="EndDialog" Value="Return" Order="2" />
+                         Default="yes" Text="[QV_ACTION]" HideCondition="(WIX_UPGRADE_DETECTED AND ALLUSERS = 1) OR (NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = &quot;machine&quot;)" ShowCondition="NOT ((WIX_UPGRADE_DETECTED AND ALLUSERS = 1) OR (NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = &quot;machine&quot;))">
+                    <!-- New install: apply the chosen scope, then the folder for it (validated). -->
+                    <Publish Property="ALLUSERS" Value="1" Order="1"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"' />
+                    <Publish Property="INSTALLFOLDER" Value="[MACHINEFOLDER]" Order="2"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"' />
+                    <Publish Property="INSTALLFOLDER" Value="[USERFOLDER]" Order="3"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"' />
+                    <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="4" Condition="NOT WIX_UPGRADE_DETECTED" />
+                    <Publish Event="EndDialog" Value="Return" Order="5" />
+                </Control>
+                <Control Id="InstallElevated" Type="PushButton" X="226" Y="243" Width="60" Height="18"
+                         ElevationShield="yes" Text="[QV_ACTION]" Hidden="yes" ShowCondition="(WIX_UPGRADE_DETECTED AND ALLUSERS = 1) OR (NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = &quot;machine&quot;)"
+                         HideCondition="NOT ((WIX_UPGRADE_DETECTED AND ALLUSERS = 1) OR (NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = &quot;machine&quot;))">
+                    <!-- New install: apply the chosen scope, then the folder for it (validated). -->
+                    <Publish Property="ALLUSERS" Value="1" Order="1"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"' />
+                    <Publish Property="INSTALLFOLDER" Value="[MACHINEFOLDER]" Order="2"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"' />
+                    <Publish Property="INSTALLFOLDER" Value="[USERFOLDER]" Order="3"
+                             Condition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"' />
+                    <Publish Event="SetTargetPath" Value="INSTALLFOLDER" Order="4" Condition="NOT WIX_UPGRADE_DETECTED" />
+                    <Publish Event="EndDialog" Value="Return" Order="5" />
                 </Control>
                 <Control Id="Cancel" Type="PushButton" X="296" Y="243" Width="54" Height="18"
                          Cancel="yes" Text="取消">
@@ -254,19 +360,51 @@
                 </Control>
             </Dialog>
 
-            <Publish Dialog="BrowseDlg" Control="OK" Event="CheckTargetPath" Value="INSTALLFOLDER" Order="1" />
-            <Publish Dialog="BrowseDlg" Control="OK" Event="SetTargetPath" Value="INSTALLFOLDER" Order="2" />
+            <!-- Finish page, styled like the welcome page. Windows' default-apps settings open only
+                 when the user presses the button; Finish just closes the installer. -->
+            <Dialog Id="QuickViewExit" Width="370" Height="270" Title="[ProductName] 安裝程式">
+                <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no"
+                         Text="WixUI_Bmp_Dialog" />
+                <Control Id="Heading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
+                         Text="{\WixUI_Font_Bigger}已完成[QV_ACTION] STL Quick View" />
+                <Control Id="RemovedHeading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='REMOVE ~= "ALL"'
+                         Text="{\WixUI_Font_Bigger}已移除 STL Quick View" />
+                <Control Id="Version" Type="Text" X="135" Y="46" Width="220" Height="14" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="版本 [ProductVersion]" />
+                <Control Id="Description" Type="Text" X="135" Y="74" Width="220" Height="28" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
+                         Text="已啟用檔案總管的模型預覽與縮圖。按 Alt+P 可開啟預覽窗格。" />
+                <Control Id="DefaultAppsText" Type="Text" X="135" Y="112" Width="220" Height="40" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
+                         Text="若要讓 STL、3MF 等檔案使用專用圖示並按兩下即以本程式開啟，請在 Windows 設定中將 STL Quick View 設為預設。" />
+                <Control Id="DefaultApps" Type="PushButton" X="135" Y="156" Width="150" Height="18"
+                         Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="開啟預設應用程式設定">
+                    <Publish Event="DoAction" Value="OpenDefaultApps" />
+                </Control>
+                <Control Id="RemovedText" Type="Text" X="135" Y="74" Width="220" Height="40" Transparent="yes"
+                         NoPrefix="yes" Hidden="yes" ShowCondition='REMOVE ~= "ALL"'
+                         Text="已移除檢視器與檔案總管整合，並恢復原本的預覽設定。" />
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <Control Id="Finish" Type="PushButton" X="296" Y="243" Width="54" Height="18"
+                         Default="yes" Cancel="yes" Text="完成">
+                    <Publish Event="EndDialog" Value="Return" />
+                </Control>
+            </Dialog>
+
+            <Publish Dialog="BrowseDlg" Control="OK" Event="CheckTargetPath" Value="[_BrowseProperty]" Order="1" />
+            <Publish Dialog="BrowseDlg" Control="OK" Event="SetTargetPath" Value="[_BrowseProperty]" Order="2" />
             <Publish Dialog="BrowseDlg" Control="OK" Event="EndDialog" Value="Return" Order="3" />
             <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
             <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
             <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
             <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
             <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
-            <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenDefaultApps" Order="1"
-                     Condition='NOT Installed AND WIXUI_EXITDIALOGOPTIONALCHECKBOX = "1"' />
-            <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="2" />
             <InstallUISequence>
+                <Show Dialog="QuickViewExit" OnExit="success" />
                 <Show Dialog="QuickViewWelcome" Before="ProgressDlg" Condition="NOT Installed" />
+                <Custom Action="CloseRunningAppsUi" After="MaintenanceWelcomeDlg" />
                 <Custom Action="NotifyExplorer" After="ExecuteAction" Condition="NOT UPGRADINGPRODUCTCODE" />
             </InstallUISequence>
         </UI>

@@ -20,6 +20,7 @@ namespace {
 struct FrameConstants {
     float transform[4][4];
     float rotation[4][4];
+    float modelView[4][4];
     float material[4];
     float keyDirection[4];
     float fillDirection[4];
@@ -163,7 +164,10 @@ public:
         context->ClearDepthStencilView(depthView.Get(), D3D11_CLEAR_DEPTH, 1, 0);
 
         FrameConstants frame{};
-        SceneMatrices(scene, frame.rotation, frame.transform);
+        const Matrices matrices = SceneMatrices(scene);
+        std::memcpy(frame.transform, matrices.transform, sizeof(frame.transform));
+        std::memcpy(frame.rotation, matrices.rotation, sizeof(frame.rotation));
+        std::memcpy(frame.modelView, matrices.modelView, sizeof(frame.modelView));
 
         // Backdrop: two triangles straight in clip space.
         float top[3], bottom[3];
@@ -189,6 +193,7 @@ public:
         frame.terms[0] = light.ambient;
         frame.terms[1] = light.keySpecular;
         frame.terms[2] = light.shininess;
+        frame.terms[3] = scene.perspective ? 1.f : 0.f;
         context->UpdateSubresource(constants.Get(), 0, nullptr, &frame, 0, 0);
         context->IASetInputLayout(meshLayout.Get());
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -224,14 +229,17 @@ public:
             const float thickness = 2.5f * dpiScale;
             ColorVertex quads[18]{};
             float origin[3];
-            Project(frame.transform, scene.origin, origin);
+            const bool originShown = Project(frame.transform, scene.origin, origin);
             for (int axis = 0; axis < 3; ++axis) {
                 stl::Point tip = scene.origin, label = scene.origin;
                 (&tip.x)[axis] += scene.axisLength;
                 (&label.x)[axis] += scene.axisLength * 1.1f;
                 float end[3], labelClip[3];
-                Project(frame.transform, tip, end);
-                Project(frame.transform, label, labelClip);
+                if (!originShown || !Project(frame.transform, tip, end) ||
+                    !Project(frame.transform, label, labelClip)) {
+                    tips[axis][0] = tips[axis][1] = -1e6f;   // behind the camera: skip
+                    continue;
+                }
                 tips[axis][0] = (labelClip[0] + 1) * 0.5f * width;
                 tips[axis][1] = (1 - labelClip[1]) * 0.5f * height;
                 float dx = (end[0] - origin[0]) * width * 0.5f, dy = (end[1] - origin[1]) * height * 0.5f;
@@ -300,11 +308,12 @@ private:
             return false;
         const D3D11_INPUT_ELEMENT_DESC meshInput[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0}};
         const D3D11_INPUT_ELEMENT_DESC colorInput[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
-        if (FAILED(device->CreateInputLayout(meshInput, 2, MeshVSCode, sizeof(MeshVSCode), &meshLayout)) ||
+        if (FAILED(device->CreateInputLayout(meshInput, ARRAYSIZE(meshInput), MeshVSCode, sizeof(MeshVSCode), &meshLayout)) ||
             FAILED(device->CreateInputLayout(colorInput, 2, ColorVSCode, sizeof(ColorVSCode), &colorLayout)))
             return false;
         const D3D11_BUFFER_DESC constantDesc{sizeof(FrameConstants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};

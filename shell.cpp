@@ -135,6 +135,7 @@ public:
             std::wstring name;
             const auto bytes = input.ReadBytes(&name);
             const auto model = model::Load(name, bytes);
+            if (model.mesh.triangles.empty()) throw std::runtime_error("No model geometry.");
             frame = RenderOverview(model.mesh, 400, 0.86, false);
             caption = Caption(model);
         } catch (const std::length_error&) {
@@ -406,6 +407,7 @@ public:
                 }
                 // ...otherwise draw the model itself, as for STL.
                 const auto model = model::Load(L"thumbnail.3mf", input.ReadBytes(nullptr), ThumbnailUnpacked);
+                if (model.mesh.triangles.empty()) return E_FAIL;
                 const auto result = RenderThumbnail(model.mesh, requested, bitmap);
                 if (SUCCEEDED(result)) *alpha = WTSAT_ARGB;
                 return result;

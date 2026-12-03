@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 namespace render {
 namespace {
@@ -185,12 +186,13 @@ public:
 
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
+        // Same camera as Direct3D; OpenGL clip depth runs from -w to w instead of 0 to w.
+        const Matrices matrices = SceneMatrices(scene);
+        float projection[4][4];
+        std::memcpy(projection, matrices.projection, sizeof(projection));
+        for (int i = 0; i < 4; ++i) projection[i][2] = 2 * projection[i][2] - projection[i][3];
         glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        const auto& view = scene.view;
-        const double unit = 0.89 * std::min(width, height) * view.zoom;
-        const double w = width / unit, h = height / unit;
-        glOrtho(w * (-0.5 - view.panX), w * (0.5 - view.panX), h * (-0.5 + view.panY), h * (0.5 + view.panY), -2, 2);
+        glLoadMatrixf(&projection[0][0]);   // row-major for row vectors == OpenGL column-major
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
 
@@ -213,6 +215,7 @@ public:
         glLightfv(GL_LIGHT1, GL_SPECULAR, none);
         glLightModelfv(GL_LIGHT_MODEL_AMBIENT, ambient);
         glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+        glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, scene.perspective ? GL_TRUE : GL_FALSE);
         glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, material);
         glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, shine);
         glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, light.shininess);
@@ -220,12 +223,7 @@ public:
         glEnable(GL_LIGHT0);
         glEnable(GL_LIGHT1);
 
-        float rotation[4][4], transform[4][4];
-        ViewMatrices(view, width, height, rotation, transform);
-        glLoadMatrixf(&rotation[0][0]);   // row-major for row vectors == OpenGL column-major
-        // Model placement: p' = (p - offset) * scale, applied before the rotation.
-        glScalef(scene.scale, scene.scale, scene.scale);
-        glTranslatef(-scene.offset.x, -scene.offset.y, -scene.offset.z);
+        glLoadMatrixf(&matrices.modelView[0][0]);   // includes the model placement
         glEnable(GL_NORMALIZE);   // keep lighting correct under the uniform scale
 
         if (count > 0 && (vbo || !vertices.empty())) {
@@ -239,9 +237,20 @@ public:
             }
             glVertexPointer(3, GL_FLOAT, sizeof(Vertex), reinterpret_cast<const void*>(base + offsetof(Vertex, p)));
             glNormalPointer(GL_FLOAT, sizeof(Vertex), reinterpret_cast<const void*>(base + offsetof(Vertex, n)));
+            if (scene.modelColors) {
+                glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+                glEnable(GL_COLOR_MATERIAL);
+                glEnableClientState(GL_COLOR_ARRAY);
+                glColorPointer(3, GL_UNSIGNED_BYTE, sizeof(Vertex),
+                               reinterpret_cast<const void*>(base + offsetof(Vertex, color)));
+            }
             const GLint first = GLint(std::min<uint32_t>(scene.first, uint32_t(count)));
             const GLsizei drawn = GLsizei(std::min<int64_t>(scene.count, int64_t(count) - first));
             glDrawArrays(GL_TRIANGLES, first, drawn);
+            if (scene.modelColors) {
+                glDisableClientState(GL_COLOR_ARRAY);
+                glDisable(GL_COLOR_MATERIAL);
+            }
             if (vbo) bindBuffer(GlArrayBuffer, 0);
             glDisableClientState(GL_VERTEX_ARRAY);
             glDisableClientState(GL_NORMAL_ARRAY);

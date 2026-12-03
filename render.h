@@ -11,16 +11,18 @@
 #include <vector>
 
 namespace render {
-// Interleaved position + normal, built once per model on the loader thread.
-struct Vertex { stl::Point p, n; };
-static_assert(sizeof(Vertex) == 24);
+// RGB bytes follow the position and normal. The fourth byte indicates an imported colour.
+struct Vertex { stl::Point p, n; uint32_t color{}; };
+static_assert(sizeof(Vertex) == 28);
 
 struct ColorVertex { float x, y, z, r, g, b, a; };
 
 struct Scene {
     stl::View view;
+    bool perspective{};              // perspective camera, otherwise orthographic
     int width{}, height{};
     COLORREF background{}, model{};
+    bool modelColors{};
     std::vector<ColorVertex> grid;   // line list in model space, empty when hidden
     bool axes{};
     stl::Point origin{};             // axis origin in model space
@@ -54,12 +56,18 @@ std::unique_ptr<Renderer> CreateOpenGL(HWND window, bool allowSoftware);
 
 // ---- Shared scene math -------------------------------------------------------------------
 
-// Row-major matrices for row vectors (p * M). `rotation` maps model to eye space (x right,
-// y up, z toward the viewer); `transform` maps model space to clip space with depth in [0, 1].
-void ViewMatrices(const stl::View& view, int width, int height, float rotation[4][4], float transform[4][4]);
-// ViewMatrices for a scene, with the scene's model placement folded into `transform`.
-void SceneMatrices(const Scene& scene, float rotation[4][4], float transform[4][4]);
-void Project(const float transform[4][4], stl::Point p, float clip[3]);
+// Row-major matrices for row vectors (p * M). Eye space has x right, y up and z toward the
+// viewer, with the camera at the origin and the model centre at (0, 0, -distance).
+struct Matrices {
+    float rotation[4][4];     // model -> eye directions (normals)
+    float modelView[4][4];    // model -> eye, including the scene placement
+    float projection[4][4];   // eye -> clip, depth in [0, 1] (Direct3D convention)
+    float transform[4][4];    // model -> clip
+};
+Matrices SceneMatrices(const Scene& scene);
+// Model point to normalised device coordinates (x, y in [-1, 1], depth in [0, 1]). Returns
+// false when the point is behind the camera.
+bool Project(const float transform[4][4], stl::Point p, float ndc[3]);
 
 // Top and bottom colours of the backdrop gradient.
 void Backdrop(COLORREF background, float top[3], float bottom[3]);

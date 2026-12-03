@@ -29,4 +29,4 @@ if errorlevel 1 exit /b 1
 copy /y README.md dist\README.md >nul
 if errorlevel 1 exit /b 1
 if not "%~1"=="installer" exit /b 0
-cl %opts% /LD /Fo:build\installer-actions.obj installer\actions.cpp /link /nologo /OUT:build\StlQuickViewInstallerActions.dll /IMPLIB:build\StlQuickViewInstallerActions.lib shell32.lib
+cl %opts% /LD /Fo:build\installer-actions.obj installer\actions.cpp /link /nologo /OUT:build\StlQuickViewInstallerActions.dll /IMPLIB:build\StlQuickViewInstallerActions.lib shell32.lib user32.lib msi.lib rstrtmgr.lib advapi32.lib

@@ -180,7 +180,7 @@ Palette ReadPalette() {
 
 Frame Render(const Mesh& mesh, int width, int height, const View& view,
              size_t faceBudget, uint64_t pixelBudget, Palette palette, bool transparent,
-             size_t first, size_t count) {
+             size_t first, size_t count, Camera camera) {
     width = std::clamp(width, 1, 1600);
     height = std::clamp(height, 1, 1600);
     const size_t pixels = size_t(width) * height;
@@ -193,19 +193,32 @@ Frame Render(const Mesh& mesh, int width, int height, const View& view,
     const float cp = float(std::cos(view.pitch)), sp = float(std::sin(view.pitch));
     const float scale = float(0.89 * std::min(width, height) * view.zoom);
     const float ox = float(width * (0.5 + view.panX)), oy = float(height * (0.5 + view.panY));
-    const auto project = [&](Point point) {
-        const float across = cy * point.x - sy * point.y;
+    const float distance = float(CameraDistance(view.zoom));
+    const float nearest = std::max(0.05f, distance - 2);
+    // Eye space: x right, y up, z toward the viewer, after the camera placement.
+    const auto toEye = [&](Point point) {
+        point = {(point.x - camera.offset.x) * camera.scale, (point.y - camera.offset.y) * camera.scale,
+                 (point.z - camera.offset.z) * camera.scale};
         const float away = sy * point.x + cy * point.y;
-        return Point{ox + scale * across, oy - scale * (sp * away + cp * point.z),
-                     sp * point.z - cp * away};
+        return Point{cy * point.x - sy * point.y, sp * away + cp * point.z, sp * point.z - cp * away};
+    };
+    // Screen position; z grows toward the viewer (1 / distance in perspective, which
+    // interpolates linearly across the screen).
+    const auto project = [&](Point eye) {
+        if (!camera.perspective) return Point{ox + scale * eye.x, oy - scale * eye.y, eye.z};
+        const float f = distance / (distance - eye.z);
+        return Point{ox + scale * eye.x * f, oy - scale * eye.y * f, 1 / (distance - eye.z)};
     };
 
     first = std::min(first, mesh.triangles.size());
     const size_t total = std::min(count, mesh.triangles.size() - first);
     const size_t faceCount = std::min(total, faceBudget);
     for (size_t i = 0; i < faceCount && pixelBudget > 0; ++i) {
-        const auto& face = mesh.triangles[first + size_t(uint64_t(i) * total / faceCount)];
-        const Point a = project(face.a), b = project(face.b), c = project(face.c);
+        const size_t faceIndex = first + size_t(uint64_t(i) * total / faceCount);
+        const auto& face = mesh.triangles[faceIndex];
+        const Point ea = toEye(face.a), eb = toEye(face.b), ec = toEye(face.c);
+        if (camera.perspective && distance - std::max({ea.z, eb.z, ec.z}) < nearest) continue;
+        const Point a = project(ea), b = project(eb), c = project(ec);
         const float area = Edge(a, b, c.x, c.y);
         if (std::abs(area) < 0.0001f) continue;
         const int left = std::max(0, int(std::floor(std::min({a.x, b.x, c.x}))));
@@ -214,15 +227,23 @@ Frame Render(const Mesh& mesh, int width, int height, const View& view,
         const int bottom = std::min(height - 1, int(std::ceil(std::max({a.y, b.y, c.y}))));
         if (left > right || top > bottom) continue;
         const uint64_t work = uint64_t(right - left + 1) * (bottom - top + 1);
-        const auto normal = Cross(Subtract(b, a), Subtract(c, a));
-        const double nx = normal.x / scale, ny = normal.y / scale, nz = normal.z / (scale * scale);
-        const double magnitude = std::sqrt(nx * nx + ny * ny + nz * nz);
+        // Lambert from the key light in eye space, two-sided.
+        const auto normal = Cross(Subtract(eb, ea), Subtract(ec, ea));
+        const double magnitude = std::sqrt(double(normal.x) * normal.x + double(normal.y) * normal.y +
+                                           double(normal.z) * normal.z);
+        if (magnitude <= 0) continue;
         const float light = float(0.38 + 0.62 * std::clamp(std::abs(
-            (0.32 * normal.x / scale - 0.53 * normal.y / scale + 0.78 * normal.z / (scale * scale))
-            / magnitude), 0.0, 1.0));
-        const uint32_t color = opaque | (uint32_t(GetRValue(palette.model) * light) << 16) |
-                               (uint32_t(GetGValue(palette.model) * light) << 8) |
-                               uint32_t(GetBValue(palette.model) * light);
+            (0.32 * normal.x + 0.53 * normal.y + 0.78 * normal.z) / magnitude), 0.0, 1.0));
+        std::array<uint32_t, 3> colors{palette.model, palette.model, palette.model};
+        if (!mesh.colors.empty()) {
+            for (size_t corner = 0; corner < colors.size(); ++corner)
+                if (const auto color = mesh.colors[faceIndex][corner]) colors[corner] = color & 0xffffff;
+        }
+        const bool gradient = colors[0] != colors[1] || colors[0] != colors[2];
+        const auto lit = [&](float r, float g, float b) {
+            return opaque | (uint32_t(r * light) << 16) | (uint32_t(g * light) << 8) | uint32_t(b * light);
+        };
+        const uint32_t flat = lit(GetRValue(colors[0]), GetGValue(colors[0]), GetBValue(colors[0]));
         for (int y = top; y <= bottom; ++y) {
             for (int x = left; x <= right; ++x) {
                 const float u = Edge(b, c, x + 0.5f, y + 0.5f) / area;
@@ -233,7 +254,11 @@ Frame Render(const Mesh& mesh, int width, int height, const View& view,
                 const size_t offset = size_t(y) * width + x;
                 if (z <= depth[offset]) continue;
                 depth[offset] = z;
-                frame.pixels[offset] = color;
+                frame.pixels[offset] = gradient
+                    ? lit(u * GetRValue(colors[0]) + v * GetRValue(colors[1]) + w * GetRValue(colors[2]),
+                          u * GetGValue(colors[0]) + v * GetGValue(colors[1]) + w * GetGValue(colors[2]),
+                          u * GetBValue(colors[0]) + v * GetBValue(colors[1]) + w * GetBValue(colors[2]))
+                    : flat;
             }
         }
         pixelBudget -= std::min(pixelBudget, work);
