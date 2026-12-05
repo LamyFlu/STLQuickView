@@ -1,4 +1,5 @@
 #include "mesh.h"
+#include "strings.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -25,7 +26,7 @@ public:
     }
 
     void Expect(std::string_view expected) {
-        if (Token() != expected) throw std::runtime_error("ASCII STL 結構不正確。");
+        if (Token() != expected) throw std::runtime_error(lang::Utf8(IDS_ERR_STL_ASCII));
     }
 
     std::string_view RestOfLine() {
@@ -45,11 +46,11 @@ public:
     float Number() {
         auto token = Token();
         if (token.starts_with('+')) token.remove_prefix(1);
-        if (token.empty()) throw std::runtime_error("STL 缺少座標。");
+        if (token.empty()) throw std::runtime_error(lang::Utf8(IDS_ERR_STL_MISSING_COORD));
         float value{};
         const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
         if (error != std::errc{} || end != token.data() + token.size() || !std::isfinite(value))
-            throw std::runtime_error("STL 座標無效。");
+            throw std::runtime_error(lang::Utf8(IDS_ERR_STL_COORD));
         return value;
     }
 
@@ -80,19 +81,19 @@ void Normalize(Mesh& mesh) {
         for (const Point p : {triangle.a, triangle.b, triangle.c}) {
             const double coords[] = {p.x, p.y, p.z};
             for (int axis = 0; axis < 3; ++axis) {
-                if (!std::isfinite(coords[axis])) throw std::runtime_error("模型座標無效。");
+                if (!std::isfinite(coords[axis])) throw std::runtime_error(lang::Utf8(IDS_ERR_COORD));
                 minimum[axis] = std::min(minimum[axis], coords[axis]);
                 maximum[axis] = std::max(maximum[axis], coords[axis]);
             }
         }
     }
-    if (mesh.triangles.empty()) throw std::runtime_error("這個模型沒有三角面。");
+    if (mesh.triangles.empty()) throw std::runtime_error(lang::Utf8(IDS_ERR_NO_TRIANGLES));
     mesh.width = maximum[0] - minimum[0];
     mesh.depth = maximum[1] - minimum[1];
     mesh.height = maximum[2] - minimum[2];
     const double diameter = std::sqrt(mesh.width * mesh.width + mesh.depth * mesh.depth +
                                       mesh.height * mesh.height);
-    if (diameter == 0) throw std::runtime_error("這個模型沒有可顯示的表面。");
+    if (diameter == 0) throw std::runtime_error(lang::Utf8(IDS_ERR_NO_SURFACE));
     const double cx = (minimum[0] + maximum[0]) * 0.5;
     const double cy = (minimum[1] + maximum[1]) * 0.5;
     const double cz = (minimum[2] + maximum[2]) * 0.5;
@@ -112,42 +113,80 @@ void Normalize(Mesh& mesh) {
             visible = n.x != 0 || n.y != 0 || n.z != 0;
         }
     }
-    if (!visible) throw std::runtime_error("這個模型沒有可顯示的表面。");
+    if (!visible) throw std::runtime_error(lang::Utf8(IDS_ERR_NO_SURFACE));
 }
 
-Mesh Parse(std::span<const char> data, StlInfo* info, Limits limits) {
-    if (data.empty()) throw std::runtime_error("這個檔案是空的。");
-    if (data.size() > limits.bytes) throw TooLarge("STL 檔案超過大小上限。", 0, data.size());
+namespace {
+// Binary STL has no standard colour, but two conventions use each facet's 16-bit attribute word
+// as 5-5-5 RGB:
+// - VisCAM / SolidView: bit 15 set means the facet has a colour; red is in the high bits.
+// - Materialise Magics: the header holds "COLOR=" and four bytes (R, G, B, A) for the whole
+//   object; bit 15 clear means the facet has its own colour, with red in the low bits.
+uint32_t Expand(unsigned r, unsigned g, unsigned b) {
+    return 0xff000000u | RGB(r * 255 / 31, g * 255 / 31, b * 255 / 31);
+}
+
+std::vector<std::array<uint32_t, 3>> StlColors(std::span<const char> data, uint32_t count) {
+    const std::string_view header(data.data(), 80);
+    const size_t tag = header.find("COLOR=");
+    const bool materialise = tag != std::string_view::npos && tag + 10 <= header.size();
+    uint32_t objectColor = 0;
+    if (materialise) {
+        const auto* rgba = reinterpret_cast<const unsigned char*>(header.data() + tag + 6);
+        objectColor = 0xff000000u | RGB(rgba[0], rgba[1], rgba[2]);
+    }
+    std::vector<std::array<uint32_t, 3>> colors(count);
+    bool any = false;
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t a{};
+        std::memcpy(&a, data.data() + 84 + 50 * i + 48, sizeof a);
+        const unsigned low = a & 31, mid = (a >> 5) & 31, high = (a >> 10) & 31;
+        uint32_t color = 0;
+        if (materialise) color = (a & 0x8000) ? objectColor : Expand(low, mid, high);
+        else if (a & 0x8000) color = Expand(high, mid, low);
+        colors[i] = {color, color, color};
+        any = any || color;
+    }
+    if (!any) colors.clear();
+    return colors;
+}
+}
+
+Mesh Parse(std::span<const char> data, StlInfo* info, Limits limits, bool loadColors) {
+    if (data.empty()) throw std::runtime_error(lang::Utf8(IDS_ERR_EMPTY_FILE));
+    if (data.size() > limits.bytes) throw TooLarge(lang::Utf8(IDS_ERR_STL_TOO_LARGE), 0, data.size());
     Mesh mesh;
     uint32_t count{};
     if (data.size() >= 84) std::memcpy(&count, data.data() + 80, sizeof count);
     if (data.size() >= 84 && 84ull + 50ull * count == data.size()) {
-        if (count > limits.faces) throw TooLarge("STL 三角面數超過上限。", count, 0);
+        if (count > limits.faces) throw TooLarge(lang::Utf8(IDS_ERR_STL_TOO_MANY_FACES), count, 0);
         mesh.triangles.resize(count);
         static_assert(sizeof(Triangle) == 36);
-        for (size_t i = 0; i < count; ++i)
-            std::memcpy(&mesh.triangles[i], data.data() + 84 + 50 * i + 12, sizeof(Triangle));
-        if (info) {
-            // Colour conventions: Materialise puts "COLOR=" in the header; VisCAM/SolidView set
-            // bit 15 of a facet's attribute word.
-            const std::string_view header(data.data(), 80);
-            info->color = header.find("COLOR=") != std::string_view::npos;
-            for (size_t i = 0; i < count && !info->color; ++i) {
-                uint16_t attribute{};
-                std::memcpy(&attribute, data.data() + 84 + 50 * i + 48, sizeof attribute);
-                info->color = (attribute & 0x8000) != 0;
-            }
+        // Colour conventions: Materialise puts "COLOR=" in the header; VisCAM/SolidView set bit 15
+        // of a facet's attribute word. Only the hint is gathered here, in the same pass; the
+        // colours themselves are read when they are asked for.
+        uint16_t attributes = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const char* facet = data.data() + 84 + 50 * i;
+            std::memcpy(&mesh.triangles[i], facet + 12, sizeof(Triangle));
+            uint16_t attribute{};
+            std::memcpy(&attribute, facet + 48, sizeof attribute);
+            attributes |= attribute;
         }
+        if (info)
+            info->color = std::string_view(data.data(), 80).find("COLOR=") != std::string_view::npos ||
+                          (attributes & 0x8000) != 0;
+        if (loadColors) mesh.colors = StlColors(data, count);
     } else {
         auto source = std::string_view(data.data(), data.size());
         if (source.starts_with("\xef\xbb\xbf")) source.remove_prefix(3);
         Text text(source);
         for (auto token = text.Token(); !token.empty(); token = text.Token()) {
-            if (token != "solid") throw std::runtime_error("STL 格式無法辨識，或檔案不完整。");
+            if (token != "solid") throw std::runtime_error(lang::Utf8(IDS_ERR_STL_UNKNOWN));
             const auto name = text.RestOfLine();
             if (info) info->solids.push_back({std::string(name), mesh.triangles.size()});
             for (token = text.Token(); token != "endsolid"; token = text.Token()) {
-                if (token != "facet") throw std::runtime_error("ASCII STL 三角面結構不正確。");
+                if (token != "facet") throw std::runtime_error(lang::Utf8(IDS_ERR_STL_FACET));
                 text.Expect("normal");
                 for (int axis = 0; axis < 3; ++axis) text.Number();
                 text.Expect("outer");
@@ -155,7 +194,7 @@ Mesh Parse(std::span<const char> data, StlInfo* info, Limits limits) {
                 const Triangle face{text.Vertex(), text.Vertex(), text.Vertex()};
                 text.Expect("endloop");
                 text.Expect("endfacet");
-                if (mesh.triangles.size() >= limits.faces) throw TooLarge("STL 三角面數超過上限。", 0, 0);
+                if (mesh.triangles.size() >= limits.faces) throw TooLarge(lang::Utf8(IDS_ERR_STL_TOO_MANY_FACES), 0, 0);
                 mesh.triangles.push_back(face);
             }
             text.SkipLine();

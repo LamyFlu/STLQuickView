@@ -2,11 +2,14 @@
 #include "version.h"
 #include "render.h"
 #include "formats.h"
+#include "strings.h"
 #include <commdlg.h>
+#include <commctrl.h>
 #include <shellapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -15,6 +18,9 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+
+// Common Controls 6: themed check boxes, combo boxes and buttons in the settings window.
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // Ask hybrid-graphics laptops for the discrete GPU from the first frame, instead of
 // waiting for the NVIDIA/AMD driver to build an application profile.
@@ -33,9 +39,9 @@ constexpr wchar_t AppTitle[] = L"STL Quick View " STLQV_VERSION_WSTR;
 constexpr UINT LoadDone = WM_APP + 1, RendererLost = WM_APP + 2;
 constexpr double Pi = 3.141592653589793, HalfTurn = Pi, QuarterTurn = Pi / 2, FullTurn = 2 * Pi;
 
-struct Unit { const wchar_t* menu; const wchar_t* suffix; };
+struct Unit { unsigned menu; const wchar_t* suffix; };
 constexpr Unit Units[] = {
-    {L"毫米 (mm)", L" mm"}, {L"公分 (cm)", L" cm"}, {L"公尺 (m)", L" m"}, {L"英寸 (in)", L" in"}, {L"不顯示單位", L""}
+    {IDS_UNIT_MM, L" mm"}, {IDS_UNIT_CM, L" cm"}, {IDS_UNIT_M, L" m"}, {IDS_UNIT_IN, L" in"}, {IDS_UNIT_NONE, L""}
 };
 
 DWORD ReadSetting(const wchar_t* name, DWORD fallback) {
@@ -45,6 +51,25 @@ DWORD ReadSetting(const wchar_t* name, DWORD fallback) {
 }
 void WriteSetting(const wchar_t* name, DWORD value) {
     RegSetKeyValueW(HKEY_CURRENT_USER, stl::SettingsKey, name, REG_DWORD, &value, sizeof(value));
+}
+
+// Loading file colours automatically is set per format, each with its own value (off until
+// checked). "AutoLoad3mfColors" keeps the name it had when only 3MF could load colours.
+constexpr const wchar_t* ColorFormats[] = {L"3MF", L"STL", L"OBJ", L"PLY"};
+constexpr const wchar_t* AutoColorSettings[] = {
+    L"AutoLoad3mfColors", L"AutoLoadStlColors", L"AutoLoadObjColors", L"AutoLoadPlyColors"};
+std::array<bool, 4> ReadAutoColors() {
+    std::array<bool, 4> result{};
+    for (size_t i = 0; i < result.size(); ++i) result[i] = ReadSetting(AutoColorSettings[i], 0) != 0;
+    return result;
+}
+// Index into ColorFormats from the file extension, or -1.
+int ColorFormat(const std::wstring& path) {
+    auto extension = std::filesystem::path(path).extension().wstring();
+    for (auto& c : extension) c = wchar_t(towupper(c));
+    for (int i = 0; i < int(std::size(ColorFormats)); ++i)
+        if (extension == std::wstring(L".") + ColorFormats[i]) return i;
+    return -1;
 }
 constexpr wchar_t AppClass[] = L"StlQuickView.Window";
 constexpr wchar_t CanvasClass[] = L"StlQuickView.Canvas";
@@ -69,9 +94,9 @@ struct LoadResult {
 
 // Renderer preference, stored as the "Renderer" setting.
 enum : UINT { RendererAuto = 0, RendererD3D11 = 1, RendererOpenGL = 2 };
-struct RendererOption { const wchar_t* menu; };
+struct RendererOption { const wchar_t* menu; };   // nullptr: IDS_RENDERER_AUTO
 constexpr RendererOption RendererOptions[] = {
-    {L"自動（Direct3D 11 優先）"}, {L"Direct3D 11"}, {L"OpenGL"}
+    {nullptr}, {L"Direct3D 11"}, {L"OpenGL"}
 };
 
 struct App {
@@ -87,12 +112,13 @@ struct App {
     std::vector<model::Part> partList; // at least one part once a model is loaded
     int selectedPart = -1;             // -1 shows every part
     bool hasColor{}, colorsLoaded{}, colorsRequested{}, colorError{}, sliced{};
-    bool autoColors = ReadSetting(L"AutoLoad3mfColors", 0) != 0;
+    std::array<bool, 4> autoColors = ReadAutoColors();   // per ColorFormats entry
     std::wstring format, fileUnit;     // e.g. L"3MF", L" mm" (empty when the file has no unit)
     int partsScroll{}, partsHover = -2;   // -2: nothing hovered, -1: "全部顯示"
     stl::View view;
     stl::Palette palette = stl::ReadPalette();
     std::wstring path, filename, message, queued;
+    uint64_t oversizeFaces{}, oversizeBytes{};   // behind the pending "load anyway?" prompt
     bool keepView{};                   // reload after a renderer switch keeps the camera
     HWND confirm{}, cancelLoad{};      // "load anyway" / "cancel" for oversized files
     bool confirmPending{};             // waiting for the user to confirm an oversized load
@@ -114,10 +140,14 @@ struct App {
     std::unique_ptr<Gdiplus::StringFormat> cubeFormat;
     std::unique_ptr<Gdiplus::FontFamily> partsFamily;
     std::unique_ptr<Gdiplus::Font> partsFont, partsBold, partsSmall;
+    HWND settingsWindow{};             // the settings window while it is open
+    bool settingsRebuild{};            // recreate it (after a language change)
     int Px(int n) const { return MulDiv(n, dpi, 96); }
 };
 
 void LayoutParts(App& app);
+void Retranslate(App& app);
+void UpdateSettings(App& app);
 
 // Read-only memory mapping of the whole file: no heap copy before parsing.
 class MappedFile {
@@ -125,16 +155,16 @@ public:
     MappedFile(const std::wstring& path, uint64_t limit) {
         file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("無法開啟這個檔案。");
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error(lang::Utf8(IDS_ERR_OPEN));
         LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file, &length) || length.QuadPart < 0) throw std::runtime_error("無法讀取檔案大小。");
-        if (uint64_t(length.QuadPart) > limit) throw stl::TooLarge("檔案超過大小上限。", 0, uint64_t(length.QuadPart));
+        if (!GetFileSizeEx(file, &length) || length.QuadPart < 0) throw std::runtime_error(lang::Utf8(IDS_ERR_READ_SIZE));
+        if (uint64_t(length.QuadPart) > limit) throw stl::TooLarge(lang::Utf8(IDS_ERR_FILE_TOO_LARGE), 0, uint64_t(length.QuadPart));
         size = size_t(length.QuadPart);
         if (size == 0) return;
         mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!mapping) throw std::runtime_error("讀取 STL 失敗。");
+        if (!mapping) throw std::runtime_error(lang::Utf8(IDS_ERR_READ));
         view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-        if (!view) throw std::runtime_error("讀取 STL 失敗。");
+        if (!view) throw std::runtime_error(lang::Utf8(IDS_ERR_READ));
     }
     ~MappedFile() {
         if (view) UnmapViewOfFile(view);
@@ -180,11 +210,11 @@ void ReadModel(const std::wstring& path, const std::shared_ptr<LoadResult>& resu
             result->model = model::Load(path, file.Bytes(), 0, limits, result->colorsRequested);
         }
         if (result->model.sliced && result->model.mesh.triangles.empty())
-            result->error = L"這是已切片的 3MF 檔案，內含 G-code，沒有可顯示的 3D 模型。";
+            result->error = lang::Text(IDS_ERR_SLICED_ONLY);
         result->vertices = BuildVertices(result->model.mesh, fallback);
     } catch (const stl::TooLarge& error) {
         if (extended) {
-            result->error = L"這個模型超過可載入的上限（3,000 萬個三角面或 2 GiB）。";
+            result->error = lang::Text(IDS_ERR_OVER_EXTENDED);
         } else {
             result->tooLarge = true;
             result->faces = error.faces;
@@ -192,7 +222,7 @@ void ReadModel(const std::wstring& path, const std::shared_ptr<LoadResult>& resu
             result->bytes = std::filesystem::file_size(std::filesystem::path(path), ignored);
         }
     } catch (const std::bad_alloc&) {
-        result->error = L"記憶體不足，無法載入這個模型。";
+        result->error = lang::Text(IDS_ERR_OUT_OF_MEMORY);
     } catch (const std::exception& error) {
         wchar_t detail[256]{};
         MultiByteToWideChar(CP_UTF8, 0, error.what(), -1, detail, ARRAYSIZE(detail));
@@ -268,24 +298,25 @@ std::wstring OversizeMessage(uint64_t faces, uint64_t bytes) {
         for (int i = int(text.size()) - 3; i > 0; i -= 3) text.insert(size_t(i), 1, L',');
         return text;
     };
+    const auto gigabytes = [](uint64_t value) {
+        wchar_t text[32]{};
+        swprintf_s(text, L"%.1f", value / 1073741824.0);
+        return std::wstring(text);
+    };
     std::wstring text;
-    if (faces) text = L"這個模型有 " + grouped(faces) + L" 個三角面，超過建議上限 200 萬。";
-    else if (bytes > stl::MaxBytes) text = L"這個檔案有 " + grouped(bytes >> 20) + L" MiB，超過建議上限 128 MiB。";
-    else text = L"這個模型超過建議上限 200 萬個三角面。";
+    if (faces) text = lang::Text(IDS_OVERSIZE_FACES, {grouped(faces)});
+    else if (bytes > stl::MaxBytes) text = lang::Text(IDS_OVERSIZE_BYTES, {grouped(bytes >> 20)});
+    else text = lang::Text(IDS_OVERSIZE);
     // Roughly 200 bytes per face: triangles, GPU vertices and the driver's copy.
     const uint64_t estimate = faces ? faces * 200 : bytes ? bytes * 4 : 0;
     if (estimate) {
-        wchar_t line[160]{};
-        swprintf_s(line, L"預估需要約 %.1f GB 記憶體", estimate / 1073741824.0);
-        text += line;
+        text += lang::Text(IDS_OVERSIZE_ESTIMATE, {gigabytes(estimate)});
         MEMORYSTATUSEX memory{sizeof(memory)};
-        if (GlobalMemoryStatusEx(&memory) && estimate > memory.ullAvailPhys) {
-            swprintf_s(line, L"，目前可用約 %.1f GB，可能不足", memory.ullAvailPhys / 1073741824.0);
-            text += line;
-        }
-        text += L"。";
+        if (GlobalMemoryStatusEx(&memory) && estimate > memory.ullAvailPhys)
+            text += lang::Text(IDS_OVERSIZE_AVAILABLE, {gigabytes(memory.ullAvailPhys)});
+        text += lang::Text(IDS_OVERSIZE_END);
     }
-    return text + L"載入需要較多時間，確定要載入嗎？";
+    return text + lang::Text(IDS_OVERSIZE_QUESTION);
 }
 
 void OpenModel(App& app, std::wstring path, bool extended = false, bool recolor = false) {
@@ -298,7 +329,9 @@ void OpenModel(App& app, std::wstring path, bool extended = false, bool recolor 
     try {
         auto result = std::make_shared<LoadResult>();
         result->recolor = recolor;
-        result->colorsRequested = recolor || app.autoColors || (app.keepView && app.colorsRequested);
+        const int colorFormat = ColorFormat(path);
+        result->colorsRequested = recolor || (colorFormat >= 0 && app.autoColors[colorFormat]) ||
+                                  (app.keepView && app.colorsRequested);
         app.colorError = false;
         if (!recolor) {
             app.filename = std::filesystem::path(path).filename().wstring();
@@ -316,10 +349,10 @@ void OpenModel(App& app, std::wstring path, bool extended = false, bool recolor 
         }
         std::thread(ReadModel, std::move(path), result, app.window, extended, app.palette.model).detach();
         app.loading = std::move(result);
-        if (!recolor) app.message = L"正在載入模型…";
+        if (!recolor) app.message = lang::Text(IDS_LOADING);
     } catch (const std::exception&) {
         if (recolor) app.colorError = true;
-        else app.message = L"無法開始載入模型。";
+        else app.message = lang::Text(IDS_LOAD_START_FAILED);
     }
     if (recolor) LayoutParts(app);
     else EnableWindow(app.reset, FALSE);
@@ -342,6 +375,8 @@ void FinishLoad(App& app) {
         return;
     }
     if (result->tooLarge) {
+        app.oversizeFaces = result->faces;
+        app.oversizeBytes = result->bytes;
         app.message = OversizeMessage(result->faces, result->bytes);
         ShowConfirm(app, true);
         EnableWindow(app.reset, FALSE);
@@ -372,6 +407,7 @@ void FinishLoad(App& app) {
     EnableWindow(app.reset, app.faces > 0);
     ShowSurface(app);
     LayoutParts(app);
+    UpdateSettings(app);
     Refresh(app);
 }
 
@@ -389,7 +425,8 @@ void Browse(App& app) {
     std::wstring path(32768, L'\0');
     OPENFILENAMEW dialog{sizeof(dialog)};
     dialog.hwndOwner = app.window;
-    dialog.lpstrFilter = model::DialogFilter;
+    const auto filter = model::DialogFilter();
+    dialog.lpstrFilter = filter.c_str();
     dialog.lpstrFile = path.data();
     dialog.nMaxFile = static_cast<DWORD>(path.size());
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
@@ -593,9 +630,9 @@ void PaintCanvas(App& app, HDC dc, RECT bounds) {
     const bool idle = app.message.empty();
     const auto bg = app.palette.background;
     const bool dark = 299 * GetRValue(bg) + 587 * GetGValue(bg) + 114 * GetBValue(bg) < 128000;
-    DrawTextLine(dc, idle ? L"拖放 3D 模型檔案" : app.filename, heading,
+    DrawTextLine(dc, idle ? lang::Text(IDS_DROP_HINT) : app.filename, heading,
                  app.titleFont, dark ? Primary : Background, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    DrawTextLine(dc, idle ? L"支援 STL、3MF、OBJ、PLY，也可以使用 Ctrl+O 開啟" : app.message, detail,
+    DrawTextLine(dc, idle ? lang::Text(IDS_DROP_DETAIL) : app.message, detail,
                  app.bodyFont, dark ? Secondary : Panel, DT_CENTER | DT_WORDBREAK);
 }
 
@@ -690,85 +727,27 @@ void ToggleGrid(App& app) {
     Refresh(app);
 }
 
-void Settings(App& app) {
-    const HMENU menu = CreatePopupMenu();
-    const HMENU units = CreatePopupMenu();
-    const HMENU engines = CreatePopupMenu();
-    if (!menu || !units || !engines) {
-        for (const HMENU m : {menu, units, engines}) if (m) DestroyMenu(m);
-        return;
-    }
-    constexpr UINT EngineBase = 30;
-    for (UINT i = 0; i < ARRAYSIZE(RendererOptions); ++i)
-        AppendMenuW(engines, MF_STRING | (i == app.rendererChoice ? MF_CHECKED : 0), EngineBase + i,
-                    RendererOptions[i].menu);
-    AppendMenuW(engines, MF_SEPARATOR, 0, nullptr);
-    std::wstring current = L"目前：CPU 繪圖";
-    if (app.renderer) {
-        current = L"目前：" + app.renderer->Api();
-        if (const auto adapter = app.renderer->Adapter(); !adapter.empty()) current += L" · " + adapter;
-    }
-    AppendMenuW(engines, MF_STRING | MF_GRAYED, 0, current.c_str());
-    constexpr UINT UnitBase = 20;
-    for (UINT i = 0; i < ARRAYSIZE(Units); ++i)
-        AppendMenuW(units, MF_STRING | (i == app.unit ? MF_CHECKED : 0), UnitBase + i, Units[i].menu);
-    AppendMenuW(units, MF_SEPARATOR, 0, nullptr);
-    if (!app.fileUnit.empty()) {
-        const std::wstring note = L"目前檔案已標示單位：" + app.fileUnit.substr(1) + L"（以檔案為準）";
-        AppendMenuW(units, MF_STRING | MF_GRAYED, 0, note.c_str());
-    } else if (app.faces > 0) {
-        AppendMenuW(units, MF_STRING | MF_GRAYED, 0, L"目前檔案未標示單位，格線依上方選擇調整");
-    }
-    AppendMenuW(menu, MF_STRING | (app.showAxes ? MF_CHECKED : 0), 10, L"顯示座標軸\tA");
-    AppendMenuW(menu, MF_STRING | (app.showGrid ? MF_CHECKED : 0), 11, L"顯示地板格線\tG");
-    AppendMenuW(menu, MF_STRING | (app.perspective ? MF_CHECKED : 0), 13, L"透視投影\tP");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(units), L"尺寸單位");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(engines), L"繪圖引擎");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 1, L"背景顏色…");
-    AppendMenuW(menu, MF_STRING, 2, L"模型顏色…");
-    AppendMenuW(menu, MF_STRING, 3, L"還原預設顏色");
-    AppendMenuW(menu, MF_STRING | (app.autoColors ? MF_CHECKED : 0), 12, L"自動載入 3MF 顏色");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"STL Quick View 版本 " STLQV_VERSION_WSTR);
-    RECT anchor{};
-    GetWindowRect(app.settings, &anchor);
-    const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NONOTIFY,
-                                       anchor.right, anchor.bottom, 0, app.window, nullptr);
-    DestroyMenu(menu);   // also destroys the submenus
-    if (!choice) return;
-    if (choice == 10) return ToggleAxes(app);
-    if (choice == 11) return ToggleGrid(app);
-    if (choice == 13) return TogglePerspective(app);
-    if (choice == 12) {
-        app.autoColors = !app.autoColors;
-        WriteSetting(L"AutoLoad3mfColors", app.autoColors);
-        if (app.autoColors && !app.loading && app.faces && app.format == L"3MF" && app.hasColor && !app.colorsRequested)
-            OpenModel(app, app.path, app.extendedLoad, true);
-        return;
-    }
-    if (choice >= int(EngineBase) && choice < int(EngineBase + ARRAYSIZE(RendererOptions))) {
-        if (UINT(choice) - EngineBase != app.rendererChoice) {
-            app.rendererChoice = UINT(choice) - EngineBase;
-            WriteSetting(L"Renderer", app.rendererChoice);
-            RestartRenderer(app);
-        }
-        return;
-    }
-    if (choice >= int(UnitBase) && choice < int(UnitBase + ARRAYSIZE(Units))) {
-        app.unit = UINT(choice) - UnitBase;
-        WriteSetting(L"Unit", app.unit);
-        Refresh(app);
-        return;
-    }
+// ---- Settings window ---------------------------------------------------------------------------
+// One page, grouped: display, colours, automatic colour loading, then language and renderer.
+// Changes apply at once; the main window waits (disabled) until the window closes.
+enum : int {
+    SetPerspective = 200, SetAxes, SetGrid, SetUnits, SetUnitNote, SetBackground, SetModel, SetResetColors,
+    SetLanguage, SetRenderer, SetRendererNote, SetAutoColors /* + ColorFormats index */
+};
+constexpr wchar_t SettingsClass[] = L"StlQuickView.Settings";
+HFONT settingsFont{};
+POINT settingsPosition{LONG_MIN, LONG_MIN};   // kept while the window is rebuilt
+
+// Applies and saves a colour: 1 background, 2 model, 3 restore both defaults.
+void ChangeColor(App& app, HWND owner, int which) {
     const COLORREF oldModel = app.palette.model;
-    if (choice == 3) {
+    if (which == 3) {
         app.palette = {};
     } else {
         static COLORREF custom[16]{};
-        auto& color = choice == 1 ? app.palette.background : app.palette.model;
+        auto& color = which == 1 ? app.palette.background : app.palette.model;
         CHOOSECOLORW picker{sizeof(picker)};
-        picker.hwndOwner = app.window;
+        picker.hwndOwner = owner;
         picker.rgbResult = color;
         picker.lpCustColors = custom;
         picker.Flags = CC_FULLOPEN | CC_RGBINIT;
@@ -780,26 +759,272 @@ void Settings(App& app) {
     const auto model = RegSetKeyValueW(HKEY_CURRENT_USER, stl::SettingsKey, L"Model", REG_DWORD,
                                        &app.palette.model, sizeof(COLORREF));
     if (background != ERROR_SUCCESS || model != ERROR_SUCCESS)
-        MessageBoxW(app.window, L"顏色已套用，系統無法儲存這次的設定。", L"STL Quick View", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(owner, lang::Text(IDS_COLOR_NOT_SAVED).c_str(), L"STL Quick View", MB_OK | MB_ICONINFORMATION);
     if (app.palette.model != oldModel && app.colorsLoaded && !app.loading &&
         app.gpuModel && app.renderer->Api() == L"OpenGL")
         OpenModel(app, app.path, app.extendedLoad, true);
     Refresh(app);
 }
 
+// Texts that follow the open file and the running renderer.
+void UpdateSettings(App& app) {
+    if (!app.settingsWindow) return;
+    std::wstring unit;
+    if (!app.fileUnit.empty()) unit = lang::Text(IDS_FILE_UNIT, {app.fileUnit.substr(1)});
+    else if (app.faces > 0) unit = lang::Text(IDS_FILE_NO_UNIT);
+    SetDlgItemTextW(app.settingsWindow, SetUnitNote, unit.c_str());
+    std::wstring current = lang::Text(IDS_CURRENT_CPU);
+    if (app.renderer) {
+        current = lang::Text(IDS_CURRENT, {app.renderer->Api()});
+        if (const auto adapter = app.renderer->Adapter(); !adapter.empty()) current += L" · " + adapter;
+    }
+    SetDlgItemTextW(app.settingsWindow, SetRendererNote, current.c_str());
+    for (const int swatch : {SetBackground, SetModel}) InvalidateRect(GetDlgItem(app.settingsWindow, swatch), nullptr, TRUE);
+}
+
+// Creates the controls; returns the client height (96-DPI units) they need.
+int BuildSettings(App& app, HWND window) {
+    constexpr int Width = 480, Margin = 12, Inner = 24, Row = 26, Label = 110;
+    auto add = [&](const wchar_t* type, const std::wstring& text, DWORD style, int x, int y, int w, int h, int id) {
+        const HWND control = CreateWindowExW(0, type, text.c_str(), WS_CHILD | WS_VISIBLE | style,
+                                             app.Px(x), app.Px(y), app.Px(w), app.Px(h), window,
+                                             reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(settingsFont), FALSE);
+        return control;
+    };
+    auto group = [&](unsigned title, int y, int rows, int extra = 0) {
+        add(L"BUTTON", lang::Text(title), BS_GROUPBOX, Margin, y, Width - 2 * Margin, 24 + rows * Row + extra, -1);
+        return y + 22;
+    };
+    auto check = [&](unsigned text, bool on, int x, int y, int w, int id, bool first = false) {
+        const HWND box = add(L"BUTTON", lang::Text(text), BS_AUTOCHECKBOX | WS_TABSTOP | (first ? WS_GROUP : 0),
+                             x, y, w, 22, id);
+        SendMessageW(box, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+    };
+    auto combo = [&](int x, int y, int w, int id, const std::vector<std::wstring>& items, UINT selected) {
+        const HWND box = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, x, y, w, 200, id);
+        for (const auto& item : items) SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        SendMessageW(box, CB_SETCURSEL, selected, 0);
+    };
+    auto label = [&](const std::wstring& text, int x, int y, int w, int id = -1) {
+        return add(L"STATIC", text, SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, x, y + 3, w, 20, id);
+    };
+    const int column = Inner + Label, fieldWidth = Width - Margin - 12 - column;
+
+    // Display: the three view switches (with their keys), then the unit for the grid.
+    int y = group(IDS_GROUP_DISPLAY, 8, 3, 30);
+    check(IDS_MENU_PERSPECTIVE, app.perspective, Inner, y, 200, SetPerspective, true);
+    check(IDS_MENU_AXES, app.showAxes, Inner + 210, y, 200, SetAxes);
+    y += Row;
+    check(IDS_MENU_GRID, app.showGrid, Inner, y, 200, SetGrid);
+    y += Row + 4;
+    label(lang::Text(IDS_MENU_UNITS), Inner, y, Label - 8);
+    std::vector<std::wstring> units;
+    for (const auto& unit : Units) units.push_back(lang::Text(unit.menu));
+    combo(column, y, 170, SetUnits, units, app.unit);
+    y += Row + 2;
+    label(L"", Inner, y - 2, Width - Margin - 12 - Inner, SetUnitNote);
+    y += Row + 10;
+
+    // Colours: a swatch button for each, and the reset.
+    y = group(IDS_GROUP_COLORS, y, 1, 6);
+    label(lang::Text(IDS_MENU_BACKGROUND), Inner, y + 2, 76);
+    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, Inner + 78, y + 1, 44, 24, SetBackground);
+    label(lang::Text(IDS_MENU_MODEL_COLOR), Inner + 138, y + 2, 64);
+    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, Inner + 204, y + 1, 44, 24, SetModel);
+    add(L"BUTTON", lang::Text(IDS_MENU_RESET_COLORS), BS_PUSHBUTTON | WS_TABSTOP, Width - Margin - 12 - 160, y, 160, 26,
+        SetResetColors);
+    y += Row + 18;
+
+    // Automatic colour loading, one box per format.
+    y = group(IDS_MENU_AUTO_COLORS, y, 1);
+    for (int i = 0; i < int(std::size(ColorFormats)); ++i) {
+        const HWND box = add(L"BUTTON", ColorFormats[i], BS_AUTOCHECKBOX | WS_TABSTOP | (i == 0 ? WS_GROUP : 0),
+                             Inner + i * 100, y, 90, 22, SetAutoColors + i);
+        SendMessageW(box, BM_SETCHECK, app.autoColors[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    y += Row + 12;
+
+    // General: language (names in their own language) and renderer.
+    y = group(IDS_GROUP_GENERAL, y, 3, 10);
+    label(lang::Text(IDS_MENU_LANGUAGE), Inner, y, Label - 8);
+    combo(column, y, fieldWidth, SetLanguage, {lang::Text(IDS_LANGUAGE_AUTO), L"English", L"繁體中文"}, lang::Chosen());
+    y += Row + 4;
+    label(lang::Text(IDS_MENU_RENDERER), Inner, y, Label - 8);
+    std::vector<std::wstring> engines;
+    for (const auto& option : RendererOptions) engines.push_back(option.menu ? option.menu : lang::Text(IDS_RENDERER_AUTO));
+    combo(column, y, fieldWidth, SetRenderer, engines, app.rendererChoice);
+    y += Row + 2;
+    label(L"", column, y - 2, fieldWidth, SetRendererNote);
+    y += Row + 22;
+
+    // Footer: version and Close.
+    label(lang::Text(IDS_MENU_VERSION, {STLQV_VERSION_WSTR}), Margin + 2, y + 2, 260, -1);
+    add(L"BUTTON", lang::Text(IDS_CLOSE), BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, Width - Margin - 96, y, 96, 28, IDOK);
+    return y + 28 + Margin;
+}
+
+LRESULT CALLBACK SettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!app) return DefWindowProcW(window, msg, wp, lp);
+    switch (msg) {
+    case WM_CTLCOLORSTATIC: {
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        const auto dc = reinterpret_cast<HDC>(wp);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GetSysColor(id == SetUnitNote || id == SetRendererNote ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
+        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        const COLORREF color = item.CtlID == SetBackground ? app->palette.background : app->palette.model;
+        RECT box = item.rcItem;
+        FillRect(item.hDC, &box, GetSysColorBrush(COLOR_WINDOW));
+        const HBRUSH frame = CreateSolidBrush(GetSysColor((item.itemState & ODS_FOCUS) ? COLOR_HIGHLIGHT : COLOR_BTNSHADOW));
+        FrameRect(item.hDC, &box, frame);
+        if (item.itemState & ODS_FOCUS) { InflateRect(&box, -1, -1); FrameRect(item.hDC, &box, frame); }
+        DeleteObject(frame);
+        InflateRect(&box, -3, -3);
+        const HBRUSH fill = CreateSolidBrush(color);
+        FillRect(item.hDC, &box, fill);
+        DeleteObject(fill);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        const auto checked = [&] { return IsDlgButtonChecked(window, id) == BST_CHECKED; };
+        const auto selected = [&] { return UINT(SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0)); };
+        if (id == IDOK || id == IDCANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
+        if (HIWORD(wp) == BN_CLICKED) {
+            if (id == SetPerspective && checked() != app->perspective) TogglePerspective(*app);
+            if (id == SetAxes && checked() != app->showAxes) ToggleAxes(*app);
+            if (id == SetGrid && checked() != app->showGrid) ToggleGrid(*app);
+            if (id == SetBackground || id == SetModel || id == SetResetColors)
+                ChangeColor(*app, window, id == SetBackground ? 1 : id == SetModel ? 2 : 3);
+            if (id >= SetAutoColors && id < SetAutoColors + int(std::size(ColorFormats))) {
+                const int format = id - SetAutoColors;
+                app->autoColors[format] = checked();
+                WriteSetting(AutoColorSettings[format], app->autoColors[format]);
+                // Turning it on loads the colours of an open file of that format.
+                if (app->autoColors[format] && ColorFormat(app->path) == format && !app->loading && app->faces &&
+                    app->hasColor && !app->colorsRequested)
+                    OpenModel(*app, app->path, app->extendedLoad, true);
+            }
+            UpdateSettings(*app);
+        }
+        if (HIWORD(wp) == CBN_SELCHANGE) {
+            if (id == SetUnits && selected() < std::size(Units)) {
+                app->unit = selected();
+                WriteSetting(L"Unit", app->unit);
+                Refresh(*app);
+            }
+            if (id == SetRenderer && selected() < std::size(RendererOptions) && selected() != app->rendererChoice) {
+                app->rendererChoice = selected();
+                WriteSetting(L"Renderer", app->rendererChoice);
+                RestartRenderer(*app);
+                UpdateSettings(*app);
+            }
+            if (id == SetLanguage && selected() <= lang::TraditionalChinese && lang::Choice(selected()) != lang::Chosen()) {
+                lang::Choose(lang::Choice(selected()));
+                Retranslate(*app);
+                app->settingsRebuild = true;   // the window comes back in the new language
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+        return 0;
+    }
+    case WM_CLOSE: {
+        RECT rect{};
+        GetWindowRect(window, &rect);
+        settingsPosition = {rect.left, rect.top};
+        // Re-enable the owner first, so Windows hands activation back to it.
+        if (!app->settingsRebuild) EnableWindow(app->window, TRUE);
+        DestroyWindow(window);
+        return 0;
+    }
+    case WM_DESTROY:
+        app->settingsWindow = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(window, msg, wp, lp);
+}
+
+// Shows the settings window and returns when it closes (rebuilding it after a language change).
+void Settings(App& app) {
+    static const bool registered = [] {
+        const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+        InitCommonControlsEx(&controls);
+        WNDCLASSW type{0, SettingsProc, 0, 0, GetModuleHandleW(nullptr), nullptr, LoadCursorW(nullptr, IDC_ARROW),
+                       GetSysColorBrush(COLOR_WINDOW), nullptr, SettingsClass};
+        return RegisterClassW(&type) != 0;
+    }();
+    if (!registered || app.settingsWindow) return;
+    settingsPosition = {LONG_MIN, LONG_MIN};
+    EnableWindow(app.window, FALSE);
+    bool quit = false;
+    int focus = SetPerspective;
+    do {
+        app.settingsRebuild = false;
+        settingsFont = CreateFontW(-app.Px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                                   CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
+        constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        constexpr DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+        const HWND window = CreateWindowExW(exStyle, SettingsClass, lang::Text(IDS_SETTINGS_TITLE).c_str(), style,
+                                            0, 0, 0, 0, app.window, nullptr, GetModuleHandleW(nullptr), &app);
+        if (!window) break;
+        app.settingsWindow = window;
+        RECT size{0, 0, app.Px(480), app.Px(BuildSettings(app, window))};
+        AdjustWindowRectExForDpi(&size, style, FALSE, exStyle, app.dpi);
+        const int w = size.right - size.left, h = size.bottom - size.top;
+        POINT at = settingsPosition;
+        if (at.x == LONG_MIN) {   // first time: centred on the viewer
+            RECT owner{};
+            GetWindowRect(app.window, &owner);
+            at = {(owner.left + owner.right - w) / 2, (owner.top + owner.bottom - h) / 2};
+        }
+        SetWindowPos(window, nullptr, at.x, at.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        UpdateSettings(app);
+        ShowWindow(window, SW_SHOW);
+        SetFocus(GetDlgItem(window, focus));
+        MSG message{};
+        while (app.settingsWindow) {
+            if (GetMessageW(&message, nullptr, 0, 0) <= 0) {
+                quit = true;
+                break;
+            }
+            if (IsDialogMessageW(window, &message)) continue;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        DeleteObject(settingsFont);
+        settingsFont = nullptr;
+        if (quit) {
+            PostQuitMessage(int(message.wParam));
+            break;
+        }
+        focus = SetLanguage;
+    } while (app.settingsRebuild);
+    EnableWindow(app.window, TRUE);
+    SetActiveWindow(app.window);
+}
+
 struct CubeFace {
-    const wchar_t* label;
+    unsigned label;   // string ID
     int axis, sign;
     double yaw, pitch;
     double right[3], up[3];   // label orientation on the face, in model axes
 };
 constexpr CubeFace Faces[] = {
-    {L"前", 1, -1, 0, 0, {1, 0, 0}, {0, 0, 1}},
-    {L"後", 1, 1, HalfTurn, 0, {-1, 0, 0}, {0, 0, 1}},
-    {L"右", 0, 1, -QuarterTurn, 0, {0, 1, 0}, {0, 0, 1}},
-    {L"左", 0, -1, QuarterTurn, 0, {0, -1, 0}, {0, 0, 1}},
-    {L"上", 2, 1, 0, QuarterTurn, {1, 0, 0}, {0, 1, 0}},
-    {L"下", 2, -1, 0, -QuarterTurn, {1, 0, 0}, {0, -1, 0}}
+    {IDS_FACE_FRONT, 1, -1, 0, 0, {1, 0, 0}, {0, 0, 1}},
+    {IDS_FACE_BACK, 1, 1, HalfTurn, 0, {-1, 0, 0}, {0, 0, 1}},
+    {IDS_FACE_RIGHT, 0, 1, -QuarterTurn, 0, {0, 1, 0}, {0, 0, 1}},
+    {IDS_FACE_LEFT, 0, -1, QuarterTurn, 0, {0, -1, 0}, {0, 0, 1}},
+    {IDS_FACE_TOP, 2, 1, 0, QuarterTurn, {1, 0, 0}, {0, 1, 0}},
+    {IDS_FACE_BOTTOM, 2, -1, 0, -QuarterTurn, {1, 0, 0}, {0, -1, 0}}
 };
 
 void PickFace(App& app, const CubeFace& face) {
@@ -896,7 +1121,7 @@ void PaintCube(App& app, HWND window, HDC target) {
         const CubeProjection projection(app.view, area);
         constexpr float Local = 50;   // label space: [-Local, Local] square per face
         if (!app.cubeFont) {
-            app.cubeFamily = std::make_unique<Gdiplus::FontFamily>(L"Microsoft JhengHei UI");
+            app.cubeFamily = std::make_unique<Gdiplus::FontFamily>(lang::Text(IDS_FONT).c_str());
             app.cubeFont = std::make_unique<Gdiplus::Font>(app.cubeFamily.get(), 46.f, Gdiplus::FontStyleBold,
                                                            Gdiplus::UnitPixel);
             app.cubeFormat = std::make_unique<Gdiplus::StringFormat>();
@@ -930,7 +1155,14 @@ void PaintCube(App& app, HWND window, HDC target) {
             g.SetTransform(&transform);
             const BYTE alpha = BYTE(std::clamp((facing - 0.12) / 0.25, 0.0, 1.0) * 255);
             Gdiplus::SolidBrush ink(Gdiplus::Color(alpha, 16, 30, 46));
-            g.DrawString(face.label, -1, &font, Gdiplus::RectF(-Local, -Local, 2 * Local, 2 * Local), &centered, &ink);
+            // Longer labels (English) are scaled down to fit the face.
+            const auto label = lang::Text(face.label);
+            Gdiplus::RectF bounds;
+            g.MeasureString(label.c_str(), -1, &font, Gdiplus::PointF(0, 0), &bounds);
+            const float fit = std::min(1.f, 1.7f * Local / std::max(bounds.Width, 1.f));
+            g.ScaleTransform(fit, fit);
+            g.DrawString(label.c_str(), -1, &font, Gdiplus::RectF(-Local / fit, -Local / fit, 2 * Local / fit, 2 * Local / fit),
+                         &centered, &ink);
             g.ResetTransform();
         }
         if (GetFocus() == window) {
@@ -986,7 +1218,7 @@ LRESULT CALLBACK CubeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         const HMENU menu = CreatePopupMenu();
         if (!menu) return 0;
         for (UINT i = 0; i < ARRAYSIZE(Faces); ++i)
-            AppendMenuW(menu, MF_STRING, i + 1, Faces[i].label);
+            AppendMenuW(menu, MF_STRING, i + 1, lang::Text(Faces[i].label).c_str());
         RECT anchor{};
         GetWindowRect(window, &anchor);
         const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
@@ -1011,7 +1243,7 @@ struct PartsLayout {
 };
 
 bool CanLoadColors(const App& app) {
-    return app.hasColor && app.format == L"3MF" && !app.colorsLoaded && (!app.colorsRequested || app.colorError);
+    return app.hasColor && !app.colorsLoaded && (!app.colorsRequested || app.colorError);
 }
 
 PartsLayout MeasureParts(const App& app) {
@@ -1046,7 +1278,7 @@ void LayoutParts(App& app) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     if (CanLoadColors(app)) {
         const int y = l.pad + l.sliced + app.Px(47) - app.partsScroll;
-        SetWindowTextW(app.loadColor, app.loading ? L"載入顏色中…" : L"載入顏色");
+        SetWindowTextW(app.loadColor, lang::Text(app.loading ? IDS_LOADING_COLORS : IDS_LOAD_COLORS).c_str());
         EnableWindow(app.loadColor, !app.loading);
         SetWindowPos(app.loadColor, HWND_TOP, app.Px(28), y, app.Px(100), app.Px(27),
                      SWP_NOACTIVATE | (y + app.Px(27) > 0 && y < height ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
@@ -1126,7 +1358,7 @@ void PaintParts(App& app, HWND window, HDC target) {
         g.SetClip(&card);
 
         if (!app.partsFont) {
-            app.partsFamily = std::make_unique<Gdiplus::FontFamily>(L"Microsoft JhengHei UI");
+            app.partsFamily = std::make_unique<Gdiplus::FontFamily>(lang::Text(IDS_FONT).c_str());
             app.partsFont = std::make_unique<Gdiplus::Font>(app.partsFamily.get(), float(app.Px(13)),
                                                             Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             app.partsBold = std::make_unique<Gdiplus::Font>(app.partsFamily.get(), float(app.Px(13)),
@@ -1149,10 +1381,10 @@ void PaintParts(App& app, HWND window, HDC target) {
         const float scroll = float(app.partsScroll);
         if (l.sliced) {
             const float y = float(l.pad) - scroll;
-            g.DrawString(L"已切片的 3MF（含 G-code）", -1, app.partsBold.get(),
+            g.DrawString(lang::Text(IDS_SLICED_TITLE).c_str(), -1, app.partsBold.get(),
                          Gdiplus::RectF(inset, y + float(app.Px(3)), float(width) - 2 * inset, float(app.Px(22))),
                          &leftText, &primary);
-            g.DrawString(L"目前顯示封裝內附的模型", -1, app.partsSmall.get(),
+            g.DrawString(lang::Text(IDS_SLICED_DETAIL).c_str(), -1, app.partsSmall.get(),
                          Gdiplus::RectF(inset, y + float(app.Px(24)), float(width) - 2 * inset, float(app.Px(20))),
                          &leftText, &secondary);
         }
@@ -1162,14 +1394,14 @@ void PaintParts(App& app, HWND window, HDC target) {
             Gdiplus::SolidBrush indicator(app.colorsLoaded ? Gdiplus::Color(255, 100, 207, 148)
                                                            : Gdiplus::Color(255, 245, 182, 66));
             g.FillEllipse(&indicator, inset, y + float(app.Px(11)), dot, dot);
-            g.DrawString(L"此檔案含有顏色資訊", -1, app.partsBold.get(),
+            g.DrawString(lang::Text(IDS_HAS_COLOR).c_str(), -1, app.partsBold.get(),
                          Gdiplus::RectF(inset + dot + float(app.Px(8)), y + float(app.Px(3)), float(width) - 2 * inset, float(app.Px(22))),
                          &leftText, &primary);
-            const wchar_t* status = app.colorsLoaded ? L"已載入可支援的表面顏色"
-                                  : app.colorError ? L"顏色載入失敗，可重試"
-                                  : app.format == L"3MF" && app.colorsRequested ? L"沒有可顯示的表面顏色"
-                                  : L"僅載入外形，未套用顏色與材質";
-            g.DrawString(status, -1, app.partsSmall.get(),
+            const auto status = lang::Text(app.colorsLoaded ? IDS_COLOR_LOADED
+                                           : app.colorError ? IDS_COLOR_FAILED
+                                           : app.colorsRequested ? IDS_COLOR_NONE
+                                           : IDS_COLOR_SHAPE_ONLY);
+            g.DrawString(status.c_str(), -1, app.partsSmall.get(),
                          Gdiplus::RectF(inset + dot + float(app.Px(8)), y + float(app.Px(24)), float(width) - 2 * inset - dot, float(app.Px(20))),
                          &leftText, &secondary);
             if (l.rows) {
@@ -1180,7 +1412,7 @@ void PaintParts(App& app, HWND window, HDC target) {
         }
         if (l.rows) {
             const float y = float(l.pad + l.sliced + l.notice) - scroll;
-            g.DrawString((L"物件（" + std::to_wstring(app.partList.size()) + L"）").c_str(), -1, app.partsSmall.get(),
+            g.DrawString(lang::Text(IDS_OBJECTS_HEADER, {std::to_wstring(app.partList.size())}).c_str(), -1, app.partsSmall.get(),
                          Gdiplus::RectF(inset, y, float(width) - 2 * inset, float(l.header)), &leftText, &secondary);
             for (int r = 0; r < l.rows; ++r) {
                 const int index = r - 1;
@@ -1197,9 +1429,9 @@ void PaintParts(App& app, HWND window, HDC target) {
                     Gdiplus::SolidBrush accent(Gdiplus::Color(255, 105, 217, 245));
                     g.FillRectangle(&accent, rowBox.X, rowBox.Y + 4, 3.f, rowBox.Height - 8);
                 }
-                const std::wstring name = index < 0 ? L"全部顯示" : app.partList[size_t(index)].name;
+                const std::wstring name = index < 0 ? lang::Text(IDS_SHOW_ALL) : app.partList[size_t(index)].name;
                 const size_t faces = index < 0 ? app.faces : app.partList[size_t(index)].count;
-                const std::wstring count = Grouped(faces) + L" 面";
+                const std::wstring count = lang::Text(IDS_FACES_SHORT, {Grouped(faces)});
                 const float countWidth = float(app.Px(78));
                 g.DrawString(name.c_str(), -1, selected || index < 0 ? app.partsBold.get() : app.partsFont.get(),
                              Gdiplus::RectF(inset, rowTop, float(width) - 2 * inset - countWidth, float(l.row)), &leftText, &primary);
@@ -1383,9 +1615,35 @@ void Fonts(App& app) {
     if (app.bodyFont) DeleteObject(app.bodyFont);
     if (app.titleFont) DeleteObject(app.titleFont);
     app.bodyFont = CreateFontW(-app.Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft JhengHei UI");
+                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
     app.titleFont = CreateFontW(-app.Px(24), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft JhengHei UI");
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
+}
+
+// Applies a language change: fonts (each language has its own), control captions, and the
+// open model, reloaded so object names and messages follow the new language.
+void Retranslate(App& app) {
+    Fonts(app);
+    app.cubeFont.reset();
+    app.cubeFamily.reset();
+    app.partsFont.reset();
+    app.partsBold.reset();
+    app.partsSmall.reset();
+    app.partsFamily.reset();
+    const std::pair<HWND, unsigned> captions[] = {
+        {app.confirm, IDS_CONFIRM_LOAD}, {app.cancelLoad, IDS_CANCEL}, {app.open, IDS_OPEN_MODEL},
+        {app.reset, IDS_RESET_VIEW}, {app.settings, IDS_SETTINGS}, {app.cube, IDS_VIEW_CUBE},
+        {app.loadColor, app.loading ? IDS_LOADING_COLORS : IDS_LOAD_COLORS}};
+    for (const auto& [control, id] : captions) SetWindowTextW(control, lang::Text(id).c_str());
+    if (app.confirmPending) {
+        app.message = OversizeMessage(app.oversizeFaces, app.oversizeBytes);
+    } else if (!app.path.empty() && !app.loading) {
+        app.keepView = true;
+        OpenModel(app, app.path, app.extendedLoad);
+    }
+    LayoutParts(app);
+    RedrawWindow(app.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Refresh(app);
 }
 
 LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1403,22 +1661,22 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         Fonts(*app);
         app->canvas = CreateWindowExW(0, CanvasClass, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                                      0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
-        app->confirm = CreateWindowExW(0, L"BUTTON", L"仍要載入", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        app->confirm = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_CONFIRM_LOAD).c_str(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
                                       0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(ConfirmButton)), nullptr, nullptr);
-        app->cancelLoad = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        app->cancelLoad = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_CANCEL).c_str(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
                                          0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(CancelLoadButton)), nullptr, nullptr);
-        app->open = CreateWindowExW(0, L"BUTTON", L"開啟模型", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        app->open = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_OPEN_MODEL).c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                    0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(OpenButton)), nullptr, nullptr);
-        app->reset = CreateWindowExW(0, L"BUTTON", L"重設視角", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        app->reset = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_RESET_VIEW).c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(ResetButton)), nullptr, nullptr);
-        app->settings = CreateWindowExW(0, L"BUTTON", L"設定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        app->settings = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_SETTINGS).c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       0, 0, 0, 0, window, reinterpret_cast<HMENU>(INT_PTR(SettingsButton)), nullptr, nullptr);
-        app->cube = CreateWindowExW(0, CubeClass, L"視角立方體", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        app->cube = CreateWindowExW(0, CubeClass, lang::Text(IDS_VIEW_CUBE).c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                     0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
         app->parts = CreateWindowExW(WS_EX_CONTROLPARENT, PartsClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                                      0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
         if (!app->canvas || !app->open || !app->reset || !app->settings || !app->cube || !app->parts) return -1;
-        app->loadColor = CreateWindowExW(0, L"BUTTON", L"載入顏色", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        app->loadColor = CreateWindowExW(0, L"BUTTON", lang::Text(IDS_LOAD_COLORS).c_str(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
                                         0, 0, 0, 0, app->parts, reinterpret_cast<HMENU>(INT_PTR(LoadColorButton)),
                                         nullptr, nullptr);
         if (!app->loadColor) return -1;
@@ -1446,7 +1704,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == ConfirmButton && app->confirmPending) OpenModel(*app, app->path, true);
         if (LOWORD(wp) == CancelLoadButton && app->confirmPending) {
             ShowConfirm(*app, false);
-            app->message = L"已取消載入。";
+            app->message = lang::Text(IDS_LOAD_CANCELLED);
             Refresh(*app);
         }
         if (LOWORD(wp) == ResetButton) Reset(*app);
@@ -1486,9 +1744,10 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                                : (pressed ? RGB(50, 69, 91) : RGB(34, 49, 69));
         SetDCBrushColor(item.hDC, fill);
         FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        const wchar_t* label = item.CtlID == LoadColorButton ? (app->loading ? L"載入顏色中…" : L"載入顏色")
-                             : item.CtlID == OpenButton ? L"開啟模型" : item.CtlID == ConfirmButton ? L"仍要載入"
-                             : item.CtlID == CancelLoadButton ? L"取消" : item.CtlID == ResetButton ? L"重設視角" : L"設定";
+        const auto label = lang::Text(item.CtlID == LoadColorButton ? (app->loading ? IDS_LOADING_COLORS : IDS_LOAD_COLORS)
+                             : item.CtlID == OpenButton ? IDS_OPEN_MODEL : item.CtlID == ConfirmButton ? IDS_CONFIRM_LOAD
+                             : item.CtlID == CancelLoadButton ? IDS_CANCEL : item.CtlID == ResetButton ? IDS_RESET_VIEW
+                             : IDS_SETTINGS);
         DrawTextLine(item.hDC, label, item.rcItem, app->bodyFont,
                      main ? Background : (disabled ? RGB(120, 140, 158) : Primary),
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1507,7 +1766,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect(dc, &paint.rcPaint, app->panelBrush);
         DrawTextLine(dc, L"STL Quick View", {app->Px(20), 0, rect.right - app->Px(325), app->Px(68)},
                      app->titleFont, Primary, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        std::wstring footer = L"左鍵旋轉  ·  右鍵平移  ·  滾輪縮放  ·  右鍵點立方體選取視角";
+        std::wstring footer = lang::Text(IDS_FOOTER_HINT);
         if (app->faces > 0) {
             // Describe the shown part, or the whole model.
             const bool single = app->selectedPart >= 0 && size_t(app->selectedPart) < app->partList.size();
@@ -1516,20 +1775,20 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                                     part ? part->size[2] : app->mesh.height};
             // A unit stated in the file (3MF) wins over the setting.
             const wchar_t* suffix = UnitSuffix(*app);
-            wchar_t metadata[240]{};
-            swprintf_s(metadata, L"   |   %ls 個三角面   ·   X %.5g × Y %.5g × Z %.5g%ls",
-                       Grouped(part ? part->count : app->faces).c_str(), dims[0], dims[1], dims[2], suffix);
-            footer = app->filename + (part ? L" › " + part->name : std::wstring()) + metadata;
+            wchar_t metadata[200]{};
+            swprintf_s(metadata, L"   ·   X %.5g × Y %.5g × Z %.5g%ls", dims[0], dims[1], dims[2], suffix);
+            footer = app->filename + (part ? L" › " + part->name : std::wstring()) + L"   |   " +
+                     lang::Text(IDS_FOOTER_FACES, {Grouped(part ? part->count : app->faces)}) + metadata;
             if (const auto grid = GridFor(*app); grid.step > 0)
-                footer += L"   ·   格線 " + FormatLength(grid.step, EffectiveUnit(*app)) + suffix;
+                footer += L"   ·   " + lang::Text(IDS_FOOTER_GRID, {FormatLength(grid.step, EffectiveUnit(*app)) + suffix});
             footer += L"   ·   " + app->format;
-            if (app->hasColor) footer += app->colorsLoaded ? L"（已載入表面顏色）" : L"（含顏色資訊，未載入）";
-            if (app->sliced) footer += L"   ·   已切片（含 G-code）";
+            if (app->hasColor) footer += lang::Text(app->colorsLoaded ? IDS_FOOTER_COLORS_LOADED : IDS_FOOTER_COLORS_AVAILABLE);
+            if (app->sliced) footer += L"   ·   " + lang::Text(IDS_FOOTER_SLICED);
             if (app->gpuModel) {
                 footer += L"   ·   " + app->renderer->Api();
-                if (app->renderer->Software()) footer += L"（軟體繪圖，未啟用顯示卡加速）";
+                if (app->renderer->Software()) footer += lang::Text(IDS_FOOTER_SOFTWARE);
             } else {
-                footer += L"   ·   CPU 繪圖";
+                footer += L"   ·   " + lang::Text(IDS_FOOTER_CPU);
             }
         }
         DrawTextLine(dc, footer, {app->Px(20), rect.bottom - app->Px(46), rect.right - app->Px(20), rect.bottom},

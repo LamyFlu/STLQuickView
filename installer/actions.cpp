@@ -138,6 +138,25 @@ void DeleteValue(const wchar_t* key, const wchar_t* name) {
 bool ForAllUsers(MSIHANDLE install) { return Property(install, L"CustomActionData") == L"1"; }
 }
 
+// Language page, Traditional Chinese chosen: starts the installer again with the embedded
+// Chinese transform (build-msi.ps1 stores it as "zhTW") and marks this one to close quietly.
+extern "C" __declspec(dllexport) UINT WINAPI RelaunchInChinese(MSIHANDLE install) {
+    const auto package = Property(install, L"OriginalDatabase");
+    wchar_t system[MAX_PATH]{};
+    if (package.empty() || !GetSystemDirectoryW(system, MAX_PATH)) return ERROR_SUCCESS;
+    const std::wstring msiexec = std::wstring(system) + L"\\msiexec.exe";
+    std::wstring command = L"\"" + msiexec + L"\" /i \"" + package + L"\" TRANSFORMS=\":zhTW\" QV_LANG_DONE=1";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(msiexec.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+        return ERROR_SUCCESS;   // stays in English
+    AllowSetForegroundWindow(process.dwProcessId);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    MsiSetPropertyW(install, L"QV_RELAUNCHED", L"1");
+    return ERROR_SUCCESS;
+}
+
 extern "C" __declspec(dllexport) UINT WINAPI NotifyExplorer(MSIHANDLE) {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
     return ERROR_SUCCESS;

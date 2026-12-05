@@ -24,7 +24,7 @@ inline constexpr Limits ExtendedLimits{ExtendedBytes, ExtendedFaces};
 // Thrown when a file exceeds the limits it is being loaded with.
 class TooLarge : public std::runtime_error {
 public:
-    TooLarge(const char* message, uint64_t faceCount, uint64_t byteCount)
+    TooLarge(const std::string& message, uint64_t faceCount, uint64_t byteCount)
         : std::runtime_error(message), faces(faceCount), bytes(byteCount) {}
     uint64_t faces;   // exact face count when known up front (binary STL), otherwise 0
     uint64_t bytes;   // file size when the size was the reason, otherwise 0
@@ -78,7 +78,8 @@ struct StlInfo {
     std::vector<Solid> solids;
     bool color{};                                         // binary colour attributes present
 };
-Mesh Parse(std::span<const char> data, StlInfo* info = nullptr, Limits limits = {});
+// `loadColors` fills Mesh::colors from binary STL facet colours (see StlInfo::color).
+Mesh Parse(std::span<const char> data, StlInfo* info = nullptr, Limits limits = {}, bool loadColors = false);
 // Validates the triangles, records size and centre, and rescales them to a unit diameter.
 void Normalize(Mesh& mesh);
 Palette ReadPalette();

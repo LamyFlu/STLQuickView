@@ -26,17 +26,82 @@ if ($Bump) {
     Write-Host "VERSION -> $version"
 }
 
+# Windows Installer automation (late-bound COM).
+function Invoke-Com($object, [string]$name, [object[]]$arguments = @(), [string]$kind = 'InvokeMethod') {
+    $object.GetType().InvokeMember($name, [Reflection.BindingFlags]$kind, $null, $object, $arguments)
+}
+
+# The English MSI is the base. Traditional Chinese is embedded as a transform ("zhTW"). The setup's
+# first page asks for the language; choosing Chinese starts msiexec again with TRANSFORMS=:zhTW
+# (installer\actions.cpp, RelaunchInChinese).
+$base = @{ Culture = 'en-US'; Language = 1033; SummaryCodepage = 1252 }
+$transforms = @(@{ Culture = 'zh-TW'; Language = 1028; SummaryCodepage = 950; Storage = 'zhTW' })
+
 & (Join-Path $PSScriptRoot 'build.ps1') -Installer
 Push-Location $PSScriptRoot
 try {
-    $wixArgs = @(
-        'build', '-arch', 'x64', '-ext', 'WixToolset.UI.wixext', '-culture', 'zh-TW',
-        '-pdbtype', 'none', '-intermediatefolder', 'build\wix', '-d', "Version=$version",
-        '-out', 'dist\StlQuickView-win-x64.msi', 'installer\Package.wxs'
-    )
-    & $WixPath @wixArgs
-    if ($LASTEXITCODE -ne 0) { throw "MSI build failed ($LASTEXITCODE)." }
-    $zip = 'dist\StlQuickView-win-x64.zip'
+    $productCode = '{' + [guid]::NewGuid().ToString().ToUpperInvariant() + '}'
+    $msi = "dist\StlQuickView-$version-win-x64.msi"
+    foreach ($language in @($base) + $transforms) {
+        $out = if ($language -eq $base) { $msi } else { "build\wix\StlQuickView-$($language.Culture).msi" }
+        $wixArgs = @(
+            'build', '-arch', 'x64', '-ext', 'WixToolset.UI.wixext', '-culture', $language.Culture,
+            '-loc', "installer\$($language.Culture).wxl", '-pdbtype', 'none',
+            '-intermediatefolder', "build\wix\$($language.Culture)",
+            '-d', "Version=$version", '-d', "Language=$($language.Language)", '-d', "SummaryCodepage=$($language.SummaryCodepage)",
+            '-d', "ProductCode=$productCode",
+            '-out', $out, 'installer\Package.wxs'
+        )
+        & $WixPath @wixArgs
+        if ($LASTEXITCODE -ne 0) { throw "MSI build failed for $($language.Culture) ($LASTEXITCODE)." }
+    }
+
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    # The English setup closes quietly after starting the Chinese one: no "setup was interrupted" page.
+    foreach ($language in @($base) + $transforms) {
+        $out = if ($language -eq $base) { $msi } else { "build\wix\StlQuickView-$($language.Culture).msi" }
+        $database = Invoke-Com $installer 'OpenDatabase' @((Resolve-Path $out).Path, 1)
+        $view = Invoke-Com $database 'OpenView' @("UPDATE ``InstallUISequence`` SET ``Condition`` = 'NOT QV_RELAUNCHED' WHERE ``Action`` = 'UserExit'")
+        Invoke-Com $view 'Execute' | Out-Null
+        Invoke-Com $view 'Close' | Out-Null
+        Invoke-Com $database 'Commit' | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($database) | Out-Null
+    }
+
+    $languages = @($base.Language)
+    foreach ($language in $transforms) {
+        $mst = [string](Join-Path $PSScriptRoot "build\wix\$($language.Culture).mst")
+        Remove-Item -LiteralPath $mst -ErrorAction SilentlyContinue
+        $reference = Invoke-Com $installer 'OpenDatabase' @((Resolve-Path $msi).Path, 0)
+        $localized = Invoke-Com $installer 'OpenDatabase' @((Resolve-Path "build\wix\StlQuickView-$($language.Culture).msi").Path, 0)
+        Invoke-Com $localized 'GenerateTransform' @($reference, $mst) | Out-Null
+        Invoke-Com $localized 'CreateTransformSummaryInfo' @($reference, $mst, 0, 0) | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($localized) | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($reference) | Out-Null
+
+        $database = Invoke-Com $installer 'OpenDatabase' @((Resolve-Path $msi).Path, 1)
+        $view = Invoke-Com $database 'OpenView' @('SELECT `Name`, `Data` FROM `_Storages`')
+        $record = Invoke-Com $installer 'CreateRecord' @(2)
+        Invoke-Com $record 'StringData' @(1, $language.Storage) 'SetProperty' | Out-Null
+        Invoke-Com $record 'SetStream' @(2, $mst) | Out-Null
+        Invoke-Com $view 'Modify' @(3, $record) | Out-Null   # msiViewModifyAssign
+        Invoke-Com $view 'Close' | Out-Null
+        Invoke-Com $database 'Commit' | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
+        [Runtime.InteropServices.Marshal]::ReleaseComObject($database) | Out-Null
+    }
+    # Only English in the summary's Template: Windows applies no language transform by itself.
+    $database = Invoke-Com $installer 'OpenDatabase' @((Resolve-Path $msi).Path, 1)
+    $summary = Invoke-Com $database 'SummaryInformation' @(1) 'GetProperty'
+    Invoke-Com $summary 'Property' @(7, "x64;$($languages -join ',')") 'SetProperty' | Out-Null
+    Invoke-Com $summary 'Persist' | Out-Null
+    Invoke-Com $database 'Commit' | Out-Null
+    [Runtime.InteropServices.Marshal]::ReleaseComObject($summary) | Out-Null
+    [Runtime.InteropServices.Marshal]::ReleaseComObject($database) | Out-Null
+    [Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
+
+    $zip = "dist\StlQuickView-$version-win-x64.zip"
     $portableFiles = @(
         'dist\StlQuickView.exe', 'dist\StlQuickViewShell.dll', 'dist\Setup.ps1', 'dist\README.md',
         'LICENSE', 'THIRD_PARTY_NOTICES.md'
@@ -45,4 +110,4 @@ try {
 } finally {
     Pop-Location
 }
-Write-Host "Built dist\StlQuickView-win-x64.msi and .zip, version $version"
+Write-Host "Built dist\StlQuickView-$version-win-x64.msi (English, Traditional Chinese) and .zip"

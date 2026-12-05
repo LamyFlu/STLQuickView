@@ -1,5 +1,6 @@
 #include <winver.h>
 #include "version.h"
+#include "strings.h"
 
 1 ICON "StlQuickView.ico"
 
@@ -27,3 +28,6 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+#include "lang/en-US.rc"
+#include "lang/zh-TW.rc"

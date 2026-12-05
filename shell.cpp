@@ -1,4 +1,5 @@
 #include "formats.h"
+#include "strings.h"
 #include <commctrl.h>
 #include <shobjidl.h>
 #include <thumbcache.h>
@@ -129,7 +130,7 @@ public:
     }
     IFACEMETHODIMP DoPreview() override {
         if (!parent || window) return E_UNEXPECTED;
-        error = nullptr;
+        error.clear();
         caption.clear();
         try {
             std::wstring name;
@@ -139,11 +140,11 @@ public:
             frame = RenderOverview(model.mesh, 400, 0.86, false);
             caption = Caption(model);
         } catch (const std::length_error&) {
-            error = L"檔案超過 64 MiB，請用 STL Quick View 開啟。";
+            error = lang::Text(IDS_PREVIEW_FILE_TOO_LARGE);
         } catch (const stl::TooLarge&) {
-            error = L"模型超過 200 萬個三角面，請用 STL Quick View 開啟。";
+            error = lang::Text(IDS_PREVIEW_TOO_MANY_FACES);
         } catch (...) {
-            error = L"無法預覽這個模型檔案。";
+            error = lang::Text(IDS_PREVIEW_FAILED);
         }
         input.Clear();
         window = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | WS_CLIPSIBLINGS,
@@ -212,16 +213,16 @@ private:
         GetClientRect(window, &client);
         SetDCBrushColor(dc, RGB(18, 26, 40));
         FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        if (preview.error) {
+        if (!preview.error.empty()) {
             InflateRect(&client, -14, 0);
             SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, RGB(223, 235, 246));
             RECT textBounds = client;
             constexpr UINT wrap = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
-            DrawTextW(dc, preview.error, -1, &textBounds, wrap | DT_CALCRECT);
+            DrawTextW(dc, preview.error.c_str(), -1, &textBounds, wrap | DT_CALCRECT);
             client.top = std::max(0L, (client.bottom - textBounds.bottom) / 2);
-            DrawTextW(dc, preview.error, -1, &client, wrap);
+            DrawTextW(dc, preview.error.c_str(), -1, &client, wrap);
         } else {
             // Model picture above, size caption below.
             const UINT dpi = GetDpiForWindow(window);
@@ -233,7 +234,7 @@ private:
             stl::PaintFrame(dc, output, preview.frame);
             if (captionHeight) {
                 const HFONT font = CreateFontW(-MulDiv(13, dpi ? dpi : 96, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft JhengHei UI");
+                                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
                 const auto previous = SelectObject(dc, font);
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, RGB(196, 214, 232));
@@ -258,7 +259,7 @@ private:
         const auto& mesh = model.mesh;
         std::wstring caption = L"X " + number(mesh.width) + L" × Y " + number(mesh.depth) + L" × Z " +
                                number(mesh.height) + model.unit;
-        if (model.parts.size() > 1) caption += L"   ·   " + std::to_wstring(model.parts.size()) + L" 個物件";
+        if (model.parts.size() > 1) caption += L"   ·   " + lang::Text(IDS_PREVIEW_OBJECTS, {std::to_wstring(model.parts.size())});
         return caption;
     }
 
@@ -268,7 +269,7 @@ private:
     RECT bounds{};
     stl::Frame frame;
     std::wstring caption;
-    const wchar_t* error{};
+    std::wstring error;
 };
 
 HBITMAP ThumbnailBitmap(UINT width, UINT height, void** bits) {
@@ -360,7 +361,7 @@ HRESULT DecodePackagePicture(std::string& encoded, UINT side, HBITMAP* bitmap) {
     return S_OK;
 }
 
-// Transparent, light-blue render of a mesh (STL thumbnails, and 3MF files without a picture).
+// Transparent, light-blue render of a mesh (STL, OBJ and PLY thumbnails, and 3MF files without a picture).
 HRESULT RenderThumbnail(const stl::Mesh& mesh, UINT requested, HBITMAP* bitmap) {
     const int side = static_cast<int>(std::min(requested, MaxRenderSide));
     const auto frame = RenderOverview(mesh, side, 0.94, true);
@@ -412,7 +413,13 @@ public:
                 if (SUCCEEDED(result)) *alpha = WTSAT_ARGB;
                 return result;
             }
-            const auto result = RenderThumbnail(input.Read(), requested, bitmap);
+            // STL, OBJ and PLY: the model itself, in the fixed thumbnail colour (file colours are
+            // not loaded). The format comes from the file name, or from the content.
+            std::wstring name;
+            const auto bytes = input.ReadBytes(&name);
+            const auto model = model::Load(name, bytes);
+            if (model.mesh.triangles.empty()) return E_FAIL;
+            const auto result = RenderThumbnail(model.mesh, requested, bitmap);
             if (SUCCEEDED(result)) *alpha = WTSAT_ARGB;
             return result;
         } catch (const std::bad_alloc&) {

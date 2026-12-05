@@ -38,9 +38,6 @@ Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUn
 // `requested` is the thumbnail size Explorer asked for; small sizes prefer a small picture.
 std::string ReadFirstPlateImage(IStream& stream, unsigned requested = 256);
 
-// File-dialog filter and the extensions the viewer accepts.
-inline constexpr wchar_t DialogFilter[] =
-    L"3D 模型 (*.stl;*.3mf;*.obj;*.ply)\0*.stl;*.3mf;*.obj;*.ply\0"
-    L"STL (*.stl)\0*.stl\0" L"3MF (*.3mf)\0*.3mf\0" L"OBJ (*.obj)\0*.obj\0" L"PLY (*.ply)\0*.ply\0"
-    L"所有檔案 (*.*)\0*.*\0";
+// File-dialog filter (pairs of NUL-terminated strings) for the extensions the viewer accepts.
+std::wstring DialogFilter();
 }

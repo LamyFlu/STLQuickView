@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Traditional Chinese text of the STL Quick View installer. -->
+<WixLocalization Culture="zh-TW" Codepage="65001" Language="1028" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+    <String Id="QvFont" Value="Microsoft JhengHei UI" />
+    <String Id="Downgrade" Value="此電腦已安裝較新版的 STL Quick View。若要改裝這個版本，請先在 Windows 設定移除目前的版本。" />
+    <String Id="ActionInstall" Value="安裝" />
+    <String Id="ActionUpdate" Value="更新" />
+    <String Id="DoneInstall" Value="已完成安裝 STL Quick View" />
+    <String Id="DoneUpdate" Value="已完成更新 STL Quick View" />
+    <String Id="ArpComments" Value="快速檢視 STL 3D 模型，並提供檔案總管預覽。" />
+    <String Id="LegacySetup" Value="請先以原先的 Setup.ps1 加上 -Uninstall 移除舊版檔案總管整合，再執行 MSI。" />
+    <String Id="OtherPreview" Value="已有其他 STL 檔案總管預覽擴充。請先停用原有擴充，再安裝 STL Quick View。" />
+    <String Id="ShortcutDescription" Value="快速檢視 STL 3D 模型" />
+    <String Id="StlTypeName" Value="STL 3D 模型" />
+    <String Id="MeshTypeName" Value="3D 模型" />
+    <String Id="AppDescription" Value="快速檢視 STL、3MF、OBJ、PLY 3D 模型。" />
+    <String Id="DialogTitle" Value="[ProductName] 安裝程式" />
+    <String Id="VersionLine" Value="版本 [ProductVersion]" />
+    <String Id="WelcomeDescription" Value="安裝會加入 STL 檢視器、檔案總管預覽與模型縮圖。" />
+    <String Id="ScopeLabel" Value="安裝對象：" />
+    <String Id="ScopeUser" Value="只為我安裝（不需系統管理員權限）" />
+    <String Id="ScopeMachine" Value="為這台電腦的所有使用者安裝（需系統管理員權限）" />
+    <String Id="FolderLabel" Value="安裝位置：" />
+    <String Id="Browse" Value="瀏覽…" />
+    <String Id="FolderNote" Value="使用中的程式（檢視器、檔案總管預覽）會在安裝時自動關閉。" />
+    <String Id="DefaultAppsHint" Value="安裝完成後，可在 Windows 設定選用專用圖示及雙擊開啟方式。" />
+    <String Id="UpgradeDescription" Value="已偵測到先前安裝的版本，會在原位置直接覆蓋更新，並保留您的顏色設定。使用中的程式會自動關閉。" />
+    <String Id="UpgradeMachine" Value="目前為所有使用者安裝，更新時需要系統管理員權限。" />
+    <String Id="UpgradeUser" Value="目前只為您安裝。若要改為所有使用者安裝，請先在 Windows 設定移除目前版本再安裝。" />
+    <String Id="Cancel" Value="取消" />
+    <String Id="RemovedHeading" Value="已移除 STL Quick View" />
+    <String Id="FinishDescription" Value="已啟用檔案總管的模型預覽與縮圖。按 Alt+P 可開啟預覽窗格。" />
+    <String Id="DefaultAppsText" Value="若要讓 STL、3MF 等檔案使用專用圖示並按兩下即以本程式開啟，請在 Windows 設定中將 STL Quick View 設為預設。" />
+    <String Id="DefaultAppsButton" Value="開啟預設應用程式設定" />
+    <String Id="RemovedText" Value="已移除檢視器與檔案總管整合，並恢復原本的預覽設定。" />
+    <String Id="Finish" Value="完成" />
+</WixLocalization>

@@ -1,18 +1,26 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
     <!-- Version comes from the VERSION file via build-msi.ps1 (-d Version=x.y.z).
-         ProductCode is generated per build, so every MSI is a major upgrade of the last one. -->
+         ProductCode is generated per build, so every MSI is a major upgrade of the last one.
+         The text is in en-US.wxl and zh-TW.wxl. build-msi.ps1 builds the package once per language
+         (Language = 1033 or 1028, same ProductCode) and embeds Chinese as a language transform. -->
     <Package Name="STL Quick View" Manufacturer="STL Quick View" Version="$(Version)"
              UpgradeCode="{01BC6F1E-C6C7-480A-BBFF-B5C10C17F20E}"
-             Scope="perUserOrMachine" Language="1028" Codepage="65001">
-        <!-- Installing over an older or the same version replaces it in place; downgrades are refused. -->
-        <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
-                      DowngradeErrorMessage="此電腦已安裝較新版的 STL Quick View。若要改裝這個版本，請先在 Windows 設定移除目前的版本。" />
+             Scope="perUserOrMachine" Language="$(Language)" Codepage="65001"
+             ProductCode="$(ProductCode)">
+        <!-- Installing over an older or the same version replaces it in place, whatever its language;
+             downgrades are refused. -->
+        <SummaryInformation Codepage="$(SummaryCodepage)" />
+        <MajorUpgrade AllowSameVersionUpgrades="yes" IgnoreLanguage="yes" Schedule="afterInstallInitialize"
+                      DowngradeErrorMessage="!(loc.Downgrade)" />
         <WixVariable Id="WixUIBannerBmp" Value="installer\banner.bmp" />
         <WixVariable Id="WixUIDialogBmp" Value="installer\dialog.bmp" />
-        <Property Id="QV_ACTION" Value="安裝" />
-        <SetProperty Id="QV_ACTION" Value="更新" After="FindRelatedProducts" Sequence="ui"
+        <Property Id="QV_ACTION" Value="!(loc.ActionInstall)" />
+        <SetProperty Id="QV_ACTION" Value="!(loc.ActionUpdate)" After="FindRelatedProducts" Sequence="ui"
                      Condition="WIX_UPGRADE_DETECTED" />
-        <Property Id="ARPCOMMENTS" Value="快速檢視 STL 3D 模型，並提供檔案總管預覽。" />
+        <Property Id="QV_DONE" Value="!(loc.DoneInstall)" />
+        <SetProperty Id="QV_DONE" Value="!(loc.DoneUpdate)" After="FindRelatedProducts" Sequence="ui"
+                     Condition="WIX_UPGRADE_DETECTED" />
+        <Property Id="ARPCOMMENTS" Value="!(loc.ArpComments)" />
         <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
         <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
         <Icon Id="ProductIcon" SourceFile="StlQuickView.ico" />
@@ -70,6 +78,10 @@
              for all users (ALLUSERS=1, Windows asks for administrator rights). A new install picks
              it on the welcome page; an upgrade keeps the scope of the installed version. -->
         <Property Id="QV_SCOPE" Value="user" />
+        <!-- First page: setup language. Chinese Windows display languages start on Chinese. -->
+        <Property Id="QV_LANG" Value="en" />
+        <SetProperty Id="QV_LANG" Value="zh" Before="CostInitialize" Sequence="ui"
+                     Condition="UserLanguageID = 1028 OR UserLanguageID = 3076 OR UserLanguageID = 5124 OR UserLanguageID = 2052 OR UserLanguageID = 4100" />
         <Property Id="PREVIOUS_MACHINE_INSTALL">
             <RegistrySearch Id="PreviousMachineInstall" Root="HKLM" Key="Software\StlQuickView\Installer"
                             Name="Engine" Type="raw" Bitness="always64" />
@@ -99,9 +111,9 @@
         <SetProperty Id="INSTALLFOLDER" Value="[%ProgramW6432]\STL Quick View\" Sequence="execute"
                      Before="CostInitialize" Condition="ALLUSERS = 1 AND NOT INSTALLFOLDER" />
         <Launch Condition='Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTING_PREVIEW_SERVER'
-                Message="請先以原先的 Setup.ps1 加上 -Uninstall 移除舊版檔案總管整合，再執行 MSI。" />
+                Message="!(loc.LegacySetup)" />
         <Launch Condition='Installed OR WIX_UPGRADE_DETECTED OR (NOT EXISTING_USER_STL_PREVIEW AND NOT EXISTING_MACHINE_STL_PREVIEW)'
-                Message="已有其他 STL 檔案總管預覽擴充。請先停用原有擴充，再安裝 STL Quick View。" />
+                Message="!(loc.OtherPreview)" />
 
         <StandardDirectory Id="ProgramFiles64Folder">
             <Directory Id="MACHINEFOLDER" Name="STL Quick View" />
@@ -112,14 +124,14 @@
                     <Component Id="Viewer" Guid="{228ACB03-58BE-4CAE-AB58-2DF2BF31AF58}">
                         <File Id="ViewerExe" Source="dist\StlQuickView.exe" />
                         <Shortcut Id="ViewerShortcut" Directory="ProgramMenuFolder" Name="STL Quick View"
-                                  Description="快速檢視 STL 3D 模型" Target="[#ViewerExe]" WorkingDirectory="INSTALLFOLDER" />
+                                  Description="!(loc.ShortcutDescription)" Target="[#ViewerExe]" WorkingDirectory="INSTALLFOLDER" />
                         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
                         <RegistryValue Root="HKMU" Key="Software\StlQuickView\Installer"
                                        Name="Engine" Value="MSI" Type="string" KeyPath="yes" />
                         <RegistryValue Root="HKMU" Key="Software\StlQuickView\Installer"
                                        Name="InstallFolder" Value="[INSTALLFOLDER]" Type="string" />
                         <RegistryKey Root="HKMU" Key="Software\Classes\$(ProgId)">
-                            <RegistryValue Value="STL 3D 模型" Type="string" />
+                            <RegistryValue Value="!(loc.StlTypeName)" Type="string" />
                             <RegistryValue Key="DefaultIcon" Value="&quot;[#ViewerExe]&quot;,0" Type="string" />
                             <RegistryValue Key="shell\open\command" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" Type="string" />
                             <RegistryValue Key="ShellEx\$(PreviewType)" Value="$(Preview)" Type="string" />
@@ -132,7 +144,7 @@
                                        Name="$(ProgId)" Type="string" Value="" />
                         <!-- 3MF, OBJ and PLY share the viewer association. The 3MF thumbnail is registered separately. -->
                         <RegistryKey Root="HKMU" Key="Software\Classes\$(MeshProgId)">
-                            <RegistryValue Value="3D 模型" Type="string" />
+                            <RegistryValue Value="!(loc.MeshTypeName)" Type="string" />
                             <RegistryValue Key="DefaultIcon" Value="&quot;[#ViewerExe]&quot;,0" Type="string" />
                             <RegistryValue Key="shell\open\command" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" Type="string" />
                         </RegistryKey>
@@ -144,7 +156,7 @@
                                        Name="$(MeshProgId)" Type="string" Value="" />
                         <RegistryKey Root="HKMU" Key="$(Capabilities)">
                             <RegistryValue Name="ApplicationName" Value="STL Quick View" Type="string" />
-                            <RegistryValue Name="ApplicationDescription" Value="快速檢視 STL、3MF、OBJ、PLY 3D 模型。" Type="string" />
+                            <RegistryValue Name="ApplicationDescription" Value="!(loc.AppDescription)" Type="string" />
                             <RegistryValue Key="FileAssociations" Name=".stl" Value="$(ProgId)" Type="string" />
                             <RegistryValue Key="FileAssociations" Name=".3mf" Value="$(MeshProgId)" Type="string" />
                             <RegistryValue Key="FileAssociations" Name=".obj" Value="$(MeshProgId)" Type="string" />
@@ -183,6 +195,17 @@
                         <RegistryValue Root="HKMU" Key="$(ThumbnailServer)" Name="ThreadingModel" Value="Apartment" Type="string" />
                         <RegistryValue Root="HKMU" Key="Software\Classes\CLSID\$(Thumbnail)" Value="STL Quick View Thumbnail" Type="string" />
                         <RegistryKey Root="HKMU" Key="Software\Classes\SystemFileAssociations\.stl">
+                            <RegistryValue Key="ShellEx\$(ThumbnailType)" Value="$(Thumbnail)" Type="string" />
+                            <RegistryValue Name="Treatment" Value="0" Type="integer" />
+                            <RegistryValue Name="TypeOverlay" Value="" Type="string" />
+                        </RegistryKey>
+                        <!-- OBJ and PLY carry no picture: drawn like STL, without their colours. -->
+                        <RegistryKey Root="HKMU" Key="Software\Classes\SystemFileAssociations\.obj">
+                            <RegistryValue Key="ShellEx\$(ThumbnailType)" Value="$(Thumbnail)" Type="string" />
+                            <RegistryValue Name="Treatment" Value="0" Type="integer" />
+                            <RegistryValue Name="TypeOverlay" Value="" Type="string" />
+                        </RegistryKey>
+                        <RegistryKey Root="HKMU" Key="Software\Classes\SystemFileAssociations\.ply">
                             <RegistryValue Key="ShellEx\$(ThumbnailType)" Value="$(Thumbnail)" Type="string" />
                             <RegistryValue Name="Treatment" Value="0" Type="integer" />
                             <RegistryValue Name="TypeOverlay" Value="" Type="string" />
@@ -231,6 +254,7 @@
 
         <Binary Id="InstallerActions" SourceFile="build\StlQuickViewInstallerActions.dll" />
         <CustomAction Id="NotifyExplorer" BinaryRef="InstallerActions" DllEntry="NotifyExplorer" Return="ignore" />
+        <CustomAction Id="RelaunchInChinese" BinaryRef="InstallerActions" DllEntry="RelaunchInChinese" Return="ignore" />
         <CustomAction Id="OpenDefaultApps" BinaryRef="InstallerActions" DllEntry="OpenDefaultApps" Return="ignore" />
         <!-- Programs that keep the files open (the viewer, the preview host, the thumbnail
              surrogate) are closed before files are replaced, so updates do not need a restart.
@@ -256,9 +280,11 @@
 
         <UIRef Id="WixUI_Common" />
         <UI>
-            <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft JhengHei UI" Size="9" />
-            <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft JhengHei UI" Size="12" />
-            <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft JhengHei UI" Size="9" Bold="yes" />
+            <TextStyle Id="WixUI_Font_Normal" FaceName="!(loc.QvFont)" Size="9" />
+            <TextStyle Id="WixUI_Font_Bigger" FaceName="!(loc.QvFont)" Size="12" />
+            <TextStyle Id="WixUI_Font_Title" FaceName="!(loc.QvFont)" Size="9" Bold="yes" />
+            <TextStyle Id="QvLang_Font" FaceName="Microsoft JhengHei UI" Size="9" />
+            <TextStyle Id="QvLang_Font_Bigger" FaceName="Microsoft JhengHei UI" Size="12" />
             <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
             <DialogRef Id="ErrorDlg" />
             <DialogRef Id="FatalError" />
@@ -271,31 +297,63 @@
             <DialogRef Id="VerifyReadyDlg" />
             <DialogRef Id="BrowseDlg" />
 
-            <Dialog Id="QuickViewWelcome" Width="370" Height="270" Title="[ProductName] 安裝程式">
+            <!-- Setup language, in both languages (the same page in either package). English goes on
+                 in this package; Chinese starts the installer again with the Chinese transform. -->
+            <Dialog Id="QuickViewLanguage" Width="370" Height="270" Title="STL Quick View Setup">
+                <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no"
+                         Text="WixUI_Bmp_Dialog" />
+                <Control Id="Heading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
+                         NoPrefix="yes" Text="{\QvLang_Font_Bigger}選擇安裝語言" />
+                <Control Id="HeadingEnglish" Type="Text" X="135" Y="44" Width="220" Height="20" Transparent="yes"
+                         NoPrefix="yes" Text="{\QvLang_Font_Bigger}Choose the setup language" />
+                <Control Id="Description" Type="Text" X="135" Y="76" Width="220" Height="14" Transparent="yes"
+                         NoPrefix="yes" Text="{\QvLang_Font}安裝程式會使用所選的語言。" />
+                <Control Id="DescriptionEnglish" Type="Text" X="135" Y="92" Width="220" Height="14" Transparent="yes"
+                         NoPrefix="yes" Text="{\QvLang_Font}Setup continues in the language you choose." />
+                <Control Id="Language" Type="RadioButtonGroup" X="135" Y="122" Width="220" Height="40" Property="QV_LANG">
+                    <RadioButtonGroup Property="QV_LANG">
+                        <RadioButton Value="zh" X="0" Y="0" Width="220" Height="16" Text="{\QvLang_Font}繁體中文" />
+                        <RadioButton Value="en" X="0" Y="20" Width="220" Height="16" Text="{\QvLang_Font}English" />
+                    </RadioButtonGroup>
+                </Control>
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <Control Id="Next" Type="PushButton" X="206" Y="243" Width="76" Height="18" Default="yes"
+                         Text="{\QvLang_Font}下一步 / Next">
+                    <Publish Event="DoAction" Value="RelaunchInChinese" Order="1" Condition='QV_LANG = "zh"' />
+                    <Publish Event="EndDialog" Value="Exit" Order="2" Condition="QV_RELAUNCHED" />
+                    <Publish Event="EndDialog" Value="Return" Order="3" Condition="NOT QV_RELAUNCHED" />
+                </Control>
+                <Control Id="Cancel" Type="PushButton" X="288" Y="243" Width="70" Height="18" Cancel="yes"
+                         Text="{\QvLang_Font}取消 / Cancel">
+                    <Publish Event="EndDialog" Value="Exit" />
+                </Control>
+            </Dialog>
+
+            <Dialog Id="QuickViewWelcome" Width="370" Height="270" Title="!(loc.DialogTitle)">
                 <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no"
                          Text="WixUI_Bmp_Dialog" />
                 <Control Id="Heading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
                          NoPrefix="yes" Text="{\WixUI_Font_Bigger}[QV_ACTION] STL Quick View" />
                 <Control Id="Version" Type="Text" X="135" Y="46" Width="220" Height="14" Transparent="yes"
-                         NoPrefix="yes" Text="版本 [ProductVersion]" />
+                         NoPrefix="yes" Text="!(loc.VersionLine)" />
                 <Control Id="Description" Type="Text" X="135" Y="72" Width="220" Height="28" Transparent="yes"
-                         NoPrefix="yes" Text="安裝會加入 STL 檢視器、檔案總管預覽與模型縮圖。" />
+                         NoPrefix="yes" Text="!(loc.WelcomeDescription)" />
                 <!-- New installs: who it is for, and where. -->
                 <Control Id="ScopeLabel" Type="Text" X="135" Y="100" Width="220" Height="12" Transparent="yes"
-                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="安裝對象：" />
+                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="!(loc.ScopeLabel)" />
                 <Control Id="Scope" Type="RadioButtonGroup" X="135" Y="114" Width="220" Height="36" Property="QV_SCOPE"
                          HideCondition="WIX_UPGRADE_DETECTED">
                     <RadioButtonGroup Property="QV_SCOPE">
-                        <RadioButton Value="user" X="0" Y="0" Width="220" Height="16" Text="只為我安裝（不需系統管理員權限）" />
-                        <RadioButton Value="machine" X="0" Y="18" Width="220" Height="16" Text="為這台電腦的所有使用者安裝（需系統管理員權限）" />
+                        <RadioButton Value="user" X="0" Y="0" Width="220" Height="16" Text="!(loc.ScopeUser)" />
+                        <RadioButton Value="machine" X="0" Y="18" Width="220" Height="16" Text="!(loc.ScopeMachine)" />
                     </RadioButtonGroup>
                 </Control>
                 <Control Id="FolderLabel" Type="Text" X="135" Y="160" Width="220" Height="12" Transparent="yes"
-                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="安裝位置：" />
+                         NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED" Text="!(loc.FolderLabel)" />
                 <Control Id="UserFolder" Type="PathEdit" X="135" Y="175" Width="164" Height="17" Property="USERFOLDER"
                          HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE = "machine"'
                          ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"' />
-                <Control Id="UserBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="瀏覽…"
+                <Control Id="UserBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="!(loc.Browse)"
                          HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE = "machine"'
                          ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE &lt;&gt; "machine"'>
                     <Publish Property="_BrowseProperty" Value="USERFOLDER" Order="1" />
@@ -304,7 +362,7 @@
                 <Control Id="MachineFolder" Type="PathEdit" X="135" Y="175" Width="164" Height="17" Property="MACHINEFOLDER"
                          Hidden="yes" ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"'
                          HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE &lt;&gt; "machine"' />
-                <Control Id="MachineBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="瀏覽…"
+                <Control Id="MachineBrowse" Type="PushButton" X="303" Y="174" Width="52" Height="18" Text="!(loc.Browse)"
                          Hidden="yes" ShowCondition='NOT WIX_UPGRADE_DETECTED AND QV_SCOPE = "machine"'
                          HideCondition='WIX_UPGRADE_DETECTED OR QV_SCOPE &lt;&gt; "machine"'>
                     <Publish Property="_BrowseProperty" Value="MACHINEFOLDER" Order="1" />
@@ -312,20 +370,20 @@
                 </Control>
                 <Control Id="FolderNote" Type="Text" X="135" Y="196" Width="220" Height="24" Transparent="yes"
                          NoPrefix="yes" HideCondition="WIX_UPGRADE_DETECTED"
-                         Text="使用中的程式（檢視器、檔案總管預覽）會在安裝時自動關閉。" />
+                         Text="!(loc.FolderNote)" />
                 <!-- Upgrades keep the folder and the scope. -->
                 <Control Id="DefaultAppsDescription" Type="Text" X="135" Y="104" Width="220" Height="28"
                          Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED"
-                         Text="安裝完成後，可在 Windows 設定選用專用圖示及雙擊開啟方式。" />
+                         Text="!(loc.DefaultAppsHint)" />
                 <Control Id="UpgradeDescription" Type="Text" X="135" Y="136" Width="220" Height="40"
                          Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED"
-                         Text="已偵測到先前安裝的版本，會在原位置直接覆蓋更新，並保留您的顏色設定。使用中的程式會自動關閉。" />
+                         Text="!(loc.UpgradeDescription)" />
                 <Control Id="UpgradeMachine" Type="Text" X="135" Y="180" Width="220" Height="28"
                          Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED AND ALLUSERS = 1"
-                         Text="目前為所有使用者安裝，更新時需要系統管理員權限。" />
+                         Text="!(loc.UpgradeMachine)" />
                 <Control Id="UpgradeUser" Type="Text" X="135" Y="180" Width="220" Height="40"
                          Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="WIX_UPGRADE_DETECTED AND NOT (ALLUSERS = 1)"
-                         Text="目前只為您安裝。若要改為所有使用者安裝，請先在 Windows 設定移除目前版本再安裝。" />
+                         Text="!(loc.UpgradeUser)" />
                 <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
                 <!-- Two identical buttons: the one with the UAC shield shows when the install needs
                      administrator rights (all users), the plain one otherwise. -->
@@ -355,40 +413,40 @@
                     <Publish Event="EndDialog" Value="Return" Order="5" />
                 </Control>
                 <Control Id="Cancel" Type="PushButton" X="296" Y="243" Width="54" Height="18"
-                         Cancel="yes" Text="取消">
+                         Cancel="yes" Text="!(loc.Cancel)">
                     <Publish Event="EndDialog" Value="Exit" />
                 </Control>
             </Dialog>
 
             <!-- Finish page, styled like the welcome page. Windows' default-apps settings open only
                  when the user presses the button; Finish just closes the installer. -->
-            <Dialog Id="QuickViewExit" Width="370" Height="270" Title="[ProductName] 安裝程式">
+            <Dialog Id="QuickViewExit" Width="370" Height="270" Title="!(loc.DialogTitle)">
                 <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no"
                          Text="WixUI_Bmp_Dialog" />
                 <Control Id="Heading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
                          NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
-                         Text="{\WixUI_Font_Bigger}已完成[QV_ACTION] STL Quick View" />
+                         Text="{\WixUI_Font_Bigger}[QV_DONE]" />
                 <Control Id="RemovedHeading" Type="Text" X="135" Y="22" Width="220" Height="20" Transparent="yes"
                          NoPrefix="yes" Hidden="yes" ShowCondition='REMOVE ~= "ALL"'
-                         Text="{\WixUI_Font_Bigger}已移除 STL Quick View" />
+                         Text="{\WixUI_Font_Bigger}!(loc.RemovedHeading)" />
                 <Control Id="Version" Type="Text" X="135" Y="46" Width="220" Height="14" Transparent="yes"
-                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="版本 [ProductVersion]" />
+                         NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="!(loc.VersionLine)" />
                 <Control Id="Description" Type="Text" X="135" Y="74" Width="220" Height="28" Transparent="yes"
                          NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
-                         Text="已啟用檔案總管的模型預覽與縮圖。按 Alt+P 可開啟預覽窗格。" />
+                         Text="!(loc.FinishDescription)" />
                 <Control Id="DefaultAppsText" Type="Text" X="135" Y="112" Width="220" Height="40" Transparent="yes"
                          NoPrefix="yes" Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"'
-                         Text="若要讓 STL、3MF 等檔案使用專用圖示並按兩下即以本程式開啟，請在 Windows 設定中將 STL Quick View 設為預設。" />
+                         Text="!(loc.DefaultAppsText)" />
                 <Control Id="DefaultApps" Type="PushButton" X="135" Y="156" Width="150" Height="18"
-                         Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="開啟預設應用程式設定">
+                         Hidden="yes" ShowCondition='NOT REMOVE ~= "ALL"' Text="!(loc.DefaultAppsButton)">
                     <Publish Event="DoAction" Value="OpenDefaultApps" />
                 </Control>
                 <Control Id="RemovedText" Type="Text" X="135" Y="74" Width="220" Height="40" Transparent="yes"
                          NoPrefix="yes" Hidden="yes" ShowCondition='REMOVE ~= "ALL"'
-                         Text="已移除檢視器與檔案總管整合，並恢復原本的預覽設定。" />
+                         Text="!(loc.RemovedText)" />
                 <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
                 <Control Id="Finish" Type="PushButton" X="296" Y="243" Width="54" Height="18"
-                         Default="yes" Cancel="yes" Text="完成">
+                         Default="yes" Cancel="yes" Text="!(loc.Finish)">
                     <Publish Event="EndDialog" Value="Return" />
                 </Control>
             </Dialog>
@@ -403,6 +461,7 @@
             <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
             <InstallUISequence>
                 <Show Dialog="QuickViewExit" OnExit="success" />
+                <Show Dialog="QuickViewLanguage" Before="QuickViewWelcome" Condition="NOT Installed AND NOT QV_LANG_DONE" />
                 <Show Dialog="QuickViewWelcome" Before="ProgressDlg" Condition="NOT Installed" />
                 <Custom Action="CloseRunningAppsUi" After="MaintenanceWelcomeDlg" />
                 <Custom Action="NotifyExplorer" After="ExecuteAction" Condition="NOT UPGRADINGPRODUCTCODE" />

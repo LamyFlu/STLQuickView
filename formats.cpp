@@ -1,10 +1,13 @@
 #include "formats.h"
+#include "strings.h"
 #include <objidl.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -19,6 +22,9 @@ using std::string_view;
 constexpr uint64_t MaxInflated = 1024ull * 1024 * 1024;   // largest 3MF part we will unpack
 
 [[noreturn]] void Fail(const char* message) { throw std::runtime_error(message); }
+[[noreturn]] void Fail(unsigned id) { throw std::runtime_error(lang::Utf8(id)); }
+
+std::wstring ObjectName(size_t number) { return lang::Text(IDS_OBJECT_N, {std::to_wstring(number)}); }
 
 std::wstring Widen(string_view utf8) {
     if (utf8.empty()) return {};
@@ -38,7 +44,7 @@ std::string Lower(string_view text) {
 thread_local size_t faceLimit = stl::MaxFaces;
 
 void AddTriangle(stl::Mesh& mesh, stl::Point a, stl::Point b, stl::Point c) {
-    if (mesh.triangles.size() >= faceLimit) throw stl::TooLarge("模型三角面數超過上限。", 0, 0);
+    if (mesh.triangles.size() >= faceLimit) throw stl::TooLarge(lang::Utf8(IDS_ERR_TOO_MANY_FACES), 0, 0);
     mesh.triangles.push_back({a, b, c});
 }
 
@@ -56,7 +62,7 @@ public:
             if (type == 0) Stored();
             else if (type == 1) Block(FixedLiterals(), FixedDistances());
             else if (type == 2) Dynamic();
-            else Fail("3MF 壓縮資料損毀。");
+            else Fail(IDS_ERR_3MF_CORRUPT);
         }
     }
 
@@ -88,7 +94,7 @@ private:
             h.firstCode[i] = uint16_t(code);
             h.firstSymbol[i] = uint16_t(k);
             code += sizes[i];
-            if (code > (1 << i)) Fail("3MF 壓縮資料損毀。");   // over-subscribed code
+            if (code > (1 << i)) Fail(IDS_ERR_3MF_CORRUPT);   // over-subscribed code
             h.maxCode[i] = uint32_t(code) << (16 - i);
             code <<= 1;
             k += sizes[i];
@@ -112,7 +118,7 @@ private:
         while (count <= 56) {
             const uint64_t byte = position < length ? input[position] : 0;
             if (position >= length) overrun += 8;
-            if (overrun > 64) Fail("3MF 壓縮資料不完整。");
+            if (overrun > 64) Fail(IDS_ERR_3MF_DATA_INCOMPLETE);
             ++position;
             buffer |= byte << count;
             count += 8;
@@ -121,7 +127,7 @@ private:
 
     uint32_t Bits(int n) {
         if (count < n) Fill();
-        if (count - overrun < n) Fail("3MF 壓縮資料不完整。");
+        if (count - overrun < n) Fail(IDS_ERR_3MF_DATA_INCOMPLETE);
         const uint32_t value = uint32_t(buffer & ((1ull << n) - 1));
         buffer >>= n;
         count -= n;
@@ -139,9 +145,9 @@ private:
         const int k = Reverse(int(buffer & 0xFFFF), 16);
         int s = FastBits + 1;
         while (s < 16 && uint32_t(k) >= h.maxCode[s]) ++s;
-        if (s >= 16) Fail("3MF 壓縮資料損毀。");
+        if (s >= 16) Fail(IDS_ERR_3MF_CORRUPT);
         const int index = (k >> (16 - s)) - h.firstCode[s] + h.firstSymbol[s];
-        if (index < 0 || index >= 288 || h.size[index] != s) Fail("3MF 壓縮資料損毀。");
+        if (index < 0 || index >= 288 || h.size[index] != s) Fail(IDS_ERR_3MF_CORRUPT);
         Bits(s);
         return h.value[index];
     }
@@ -149,7 +155,7 @@ private:
     void Stored() {
         Bits(count & 7);   // align to a byte boundary
         const uint32_t len = Bits(16), nlen = Bits(16);
-        if ((len ^ 0xFFFF) != nlen) Fail("3MF 壓縮資料損毀。");
+        if ((len ^ 0xFFFF) != nlen) Fail(IDS_ERR_3MF_CORRUPT);
         Grow(len);
         for (uint32_t i = 0; i < len; ++i) out.push_back(uint8_t(Bits(8)));
     }
@@ -179,7 +185,7 @@ private:
     void Dynamic() {
         static constexpr uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
         const int literals = int(Bits(5)) + 257, distances = int(Bits(5)) + 1, codes = int(Bits(4)) + 4;
-        if (literals > 286) Fail("3MF 壓縮資料損毀。");
+        if (literals > 286) Fail(IDS_ERR_3MF_CORRUPT);
         uint8_t codeLengths[19]{};
         for (int i = 0; i < codes; ++i) codeLengths[order[i]] = uint8_t(Bits(3));
         Huffman lengthsTable;
@@ -194,7 +200,7 @@ private:
             int repeat = 0;
             uint8_t fill = 0;
             if (symbol == 16) {
-                if (n == 0) Fail("3MF 壓縮資料損毀。");
+                if (n == 0) Fail(IDS_ERR_3MF_CORRUPT);
                 fill = lengths[n - 1];
                 repeat = 3 + int(Bits(2));
             } else if (symbol == 17) {
@@ -202,7 +208,7 @@ private:
             } else {
                 repeat = 11 + int(Bits(7));
             }
-            if (n + repeat > literals + distances) Fail("3MF 壓縮資料損毀。");
+            if (n + repeat > literals + distances) Fail(IDS_ERR_3MF_CORRUPT);
             std::fill(lengths + n, lengths + n + repeat, fill);
             n += repeat;
         }
@@ -231,12 +237,12 @@ private:
             }
             if (symbol == 256) return;
             const int li = symbol - 257;
-            if (li >= 29) Fail("3MF 壓縮資料損毀。");
+            if (li >= 29) Fail(IDS_ERR_3MF_CORRUPT);
             const size_t len = lengthBase[li] + Bits(lengthExtra[li]);
             const int di = Decode(distances);
-            if (di >= 30) Fail("3MF 壓縮資料損毀。");
+            if (di >= 30) Fail(IDS_ERR_3MF_CORRUPT);
             const size_t distance = distanceBase[di] + Bits(distanceExtra[di]);
-            if (distance > out.size()) Fail("3MF 壓縮資料損毀。");
+            if (distance > out.size()) Fail(IDS_ERR_3MF_CORRUPT);
             Grow(len);
             const size_t from = out.size() - distance;
             for (size_t i = 0; i < len; ++i) out.push_back(out[from + i]);
@@ -244,7 +250,7 @@ private:
     }
 
     void Grow(size_t extra) {
-        if (extra > limit - out.size()) Fail("3MF 壓縮資料大小不符。");
+        if (extra > limit - out.size()) Fail(IDS_ERR_3MF_SIZE_MISMATCH);
     }
 
     const uint8_t* input;
@@ -273,7 +279,7 @@ public:
 
     explicit Zip(IStream& source) : stream(&source) {
         STATSTG stat{};
-        if (FAILED(stream->Stat(&stat, STATFLAG_NONAME))) Fail("無法讀取 3MF 檔案大小。");
+        if (FAILED(stream->Stat(&stat, STATFLAG_NONAME))) Fail(IDS_ERR_3MF_READ_SIZE);
         size = stat.cbSize.QuadPart;
         Index();
     }
@@ -288,32 +294,32 @@ public:
 
     std::string Read(string_view name) const {
         const auto found = entries_.find(Key(name));
-        if (found == entries_.end()) Fail("3MF 缺少模型資料。");
+        if (found == entries_.end()) Fail(IDS_ERR_3MF_NO_MODEL_DATA);
         const Entry& entry = found->second;
         const uint64_t limit = stream ? MaxPictureBytes : remaining;
         if (entry.unpacked > limit || (stream && entry.packed > limit))
-            Fail("3MF 項目超過大小限制。");
+            Fail(IDS_ERR_3MF_ENTRY_TOO_LARGE);
         if (!stream) remaining -= entry.unpacked;   // budget shared by every part read from the package
-        if (entry.flags & 1) Fail("3MF 使用了加密的 ZIP 項目。");
+        if (entry.flags & 1) Fail(IDS_ERR_3MF_ENCRYPTED);
         std::vector<uint8_t> buffer;
         const auto* header = Range(entry.offset, 30, buffer);
-        if (U32(header) != 0x04034b50) Fail("3MF ZIP 項目損毀。");
+        if (U32(header) != 0x04034b50) Fail(IDS_ERR_3MF_ENTRY_CORRUPT);
         const uint64_t headerSize = 30ull + U16(header + 26) + U16(header + 28);
-        if (headerSize > size - entry.offset) Fail("3MF ZIP 項目不完整。");
+        if (headerSize > size - entry.offset) Fail(IDS_ERR_3MF_ENTRY_INCOMPLETE);
         const auto* packed = Range(entry.offset + headerSize, entry.packed, buffer);
         if (entry.method == 0 && entry.packed == entry.unpacked)
             return std::string(reinterpret_cast<const char*>(packed), size_t(entry.packed));
-        if (entry.method != 8) Fail("3MF 使用了不支援的壓縮方式。");
+        if (entry.method != 8) Fail(IDS_ERR_3MF_METHOD);
         std::vector<uint8_t> out;
         out.reserve(size_t(entry.unpacked));
         Inflater(packed, size_t(entry.packed), out, size_t(entry.unpacked)).Run();
-        if (out.size() != entry.unpacked) Fail("3MF 壓縮資料大小不符。");
+        if (out.size() != entry.unpacked) Fail(IDS_ERR_3MF_SIZE_MISMATCH);
         return std::string(out.begin(), out.end());
     }
 
 private:
     void Index() {
-        if (size < 22) Fail("3MF 檔案不完整。");
+        if (size < 22) Fail(IDS_ERR_3MF_INCOMPLETE);
         std::vector<uint8_t> tailBuffer, directoryBuffer;
         constexpr size_t FullTail = 22 + 65535 + 20;
         size_t tailSize = size_t(std::min<uint64_t>(size, stream ? 4096 : FullTail));
@@ -330,33 +336,33 @@ private:
             }
             if (closing) break;
             if (tailSize >= std::min<uint64_t>(size, FullTail))
-                Fail("3MF 檔案不完整（找不到 ZIP 目錄）。");
+                Fail(IDS_ERR_3MF_NO_DIRECTORY);
             tailSize = size_t(std::min<uint64_t>(size, FullTail));
         }
         uint64_t entries = U16(closing + 10), directorySize = U32(closing + 12), directory = U32(closing + 16);
         // ZIP64 end-of-directory record, if the classic fields overflowed.
         if (entries == 0xFFFF || directory == 0xFFFFFFFF || directorySize == 0xFFFFFFFF) {
             const auto closingOffset = size - tailSize + end;
-            if (closingOffset < 20) Fail("3MF ZIP64 目錄損毀。");
+            if (closingOffset < 20) Fail(IDS_ERR_3MF_ZIP64);
             const auto* locator = end >= 20 ? closing - 20 : Range(closingOffset - 20, 20, directoryBuffer);
-            if (U32(locator) != 0x07064b50) Fail("3MF ZIP64 目錄損毀。");
+            if (U32(locator) != 0x07064b50) Fail(IDS_ERR_3MF_ZIP64);
             const auto* record = Range(U64(locator + 8), 56, directoryBuffer);
-            if (U32(record) != 0x06064b50) Fail("3MF ZIP64 目錄損毀。");
+            if (U32(record) != 0x06064b50) Fail(IDS_ERR_3MF_ZIP64);
             entries = U64(record + 32);
             directorySize = U64(record + 40);
             directory = U64(record + 48);
         }
         if (entries > directorySize / 46 || (stream && directorySize > MaxPictureDirectory))
-            Fail("3MF ZIP 目錄超過限制。");
+            Fail(IDS_ERR_3MF_DIRECTORY_LIMIT);
         if (entries == 0) return;
         const auto* listing = Range(directory, directorySize, directoryBuffer);
         size_t at = 0;
         for (uint64_t i = 0; i < entries; ++i) {
-            if (directorySize - at < 46 || U32(listing + at) != 0x02014b50) Fail("3MF ZIP 目錄損毀。");
+            if (directorySize - at < 46 || U32(listing + at) != 0x02014b50) Fail(IDS_ERR_3MF_DIRECTORY);
             const auto* row = listing + at;
             const size_t nameLength = U16(row + 28), extraLength = U16(row + 30), commentLength = U16(row + 32);
             const size_t rowSize = 46 + nameLength + extraLength + commentLength;
-            if (rowSize > directorySize - at) Fail("3MF ZIP 目錄損毀。");
+            if (rowSize > directorySize - at) Fail(IDS_ERR_3MF_DIRECTORY);
             at += rowSize;
             if (stream && nameLength > 200) continue;
             const auto name = Key(string_view(reinterpret_cast<const char*>(row + 46), nameLength));
@@ -371,7 +377,7 @@ private:
             const size_t extraEnd = 46 + nameLength + extraLength;
             for (size_t e = 46 + nameLength; e + 4 <= extraEnd;) {
                 const uint16_t id = U16(row + e), length = U16(row + e + 2);
-                if (length > extraEnd - e - 4) Fail("3MF ZIP 附加欄位損毀。");
+                if (length > extraEnd - e - 4) Fail(IDS_ERR_3MF_EXTRA_FIELD);
                 if (id == 1) {
                     size_t f = e + 4;
                     if (entry.unpacked == 0xFFFFFFFF && f + 8 <= e + 4 + length) { entry.unpacked = U64(row + f); f += 8; }
@@ -386,18 +392,18 @@ private:
 
     const uint8_t* Range(uint64_t offset, uint64_t count, std::vector<uint8_t>& buffer) const {
         if (offset > size || count > size - offset || offset > INT64_MAX || count > UINT32_MAX)
-            Fail("3MF ZIP 項目不完整。");
+            Fail(IDS_ERR_3MF_ENTRY_INCOMPLETE);
         if (!stream) return data + size_t(offset);
         if (count == 0) return reinterpret_cast<const uint8_t*>("");
         LARGE_INTEGER position{};
         position.QuadPart = static_cast<LONGLONG>(offset);
-        if (FAILED(stream->Seek(position, STREAM_SEEK_SET, nullptr))) Fail("無法定位 3MF ZIP 項目。");
+        if (FAILED(stream->Seek(position, STREAM_SEEK_SET, nullptr))) Fail(IDS_ERR_3MF_SEEK);
         buffer.resize(size_t(count));
         for (ULONG at = 0; at < count;) {
             const ULONG requested = static_cast<ULONG>(count - at);
             ULONG received{};
             if (FAILED(stream->Read(buffer.data() + at, requested, &received)) || !received || received > requested)
-                Fail("無法讀取 3MF ZIP 項目。");
+                Fail(IDS_ERR_3MF_READ_ENTRY);
             at += received;
         }
         return buffer.data();
@@ -460,7 +466,7 @@ public:
                 else if (text[at] == '"' || text[at] == '\'') quote = text[at];
                 ++at;
             }
-            if (at >= text.size()) Fail("3MF 模型 XML 不完整。");
+            if (at >= text.size()) Fail(IDS_ERR_3MF_XML);
             size_t attributesEnd = at;
             if (attributesEnd > attributesStart && text[attributesEnd - 1] == '/') { tag.selfClosing = true; --attributesEnd; }
             tag.attributes = text.substr(attributesStart, attributesEnd - attributesStart);
@@ -916,8 +922,11 @@ Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked, bool loadColors
     const ModelFile& main = file(root);
     result.unit = UnitLabel(main.unit);
     const auto slicerObjects = SlicerObjects(zip, loadColors);
-    const auto filaments = loadColors || !result.hasColor ? SlicerPalette(zip) : std::vector<uint32_t>{};
-    result.hasColor = result.hasColor || std::any_of(filaments.begin(), filaments.end(), [](uint32_t color) { return color != 0; });
+    // The slicer's filament colours are read only when colours are loaded. Without them, the
+    // file only has to say it carries them: a project settings file is enough for the hint.
+    const auto filaments = loadColors ? SlicerPalette(zip) : std::vector<uint32_t>{};
+    result.hasColor = result.hasColor || std::any_of(filaments.begin(), filaments.end(), [](uint32_t color) { return color != 0; }) ||
+                      (!loadColors && zip.Has("Metadata/project_settings.config"));
     // Texture or colour resources anywhere in the package also count.
     for (const auto& name : entries) {
         if (name.starts_with("3d/textures/") || name.starts_with("3d/texture/")) result.hasColor = true;
@@ -926,10 +935,10 @@ Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked, bool loadColors
     std::function<void(const std::string&, uint32_t, const Affine&, int, const SlicerObject*, uint32_t)> emit =
         [&](const std::string& path, uint32_t id, const Affine& transform, int depth,
             const SlicerObject* slicer, uint32_t slot) {
-            if (depth > 32) Fail("3MF 元件巢狀層數過深。");
+            if (depth > 32) Fail(IDS_ERR_3MF_NESTING);
             ModelFile& owner = file(path);
             const auto found = owner.objects.find(id);
-            if (found == owner.objects.end()) Fail("3MF 參照了不存在的物件。");
+            if (found == owner.objects.end()) Fail(IDS_ERR_3MF_MISSING_OBJECT);
             const Object& object = found->second;
             if (object.support) return;
             if (slicer && depth > 0) {
@@ -938,7 +947,7 @@ Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked, bool loadColors
             for (size_t i = 0; i < object.triangles.size(); ++i) {
                 const auto& t = object.triangles[i];
                 if (t[0] >= object.vertices.size() || t[1] >= object.vertices.size() || t[2] >= object.vertices.size())
-                    Fail("3MF 三角面參照了不存在的頂點。");
+                    Fail(IDS_ERR_3MF_MISSING_VERTEX);
                 AddTriangle(result.mesh, transform.Apply(object.vertices[t[0]]), transform.Apply(object.vertices[t[1]]),
                             transform.Apply(object.vertices[t[2]]));
                 if (loadColors) {
@@ -969,26 +978,86 @@ Model Load3mf(std::span<const char> bytes, uint64_t maxUnpacked, bool loadColors
         const auto& objects = file(path).objects;
         if (const auto found = objects.find(item.id); found != objects.end()) name = found->second.name;
         if (name.empty() && slicer) name = slicer->name;
-        std::wstring label = name.empty() ? L"物件 " + std::to_wstring(result.parts.size() + 1) : Widen(name);
+        std::wstring label = name.empty() ? ObjectName(result.parts.size() + 1) : Widen(name);
         if (const int n = ++seen[name]; n > 1 && !name.empty()) label += L" (" + std::to_wstring(n) + L")";
         result.parts.push_back({label, first, count});
     }
-    if (result.mesh.triangles.empty() && !result.sliced) Fail("這個 3MF 沒有可顯示的模型。");
+    if (result.mesh.triangles.empty() && !result.sliced) Fail(IDS_ERR_3MF_EMPTY);
     return result;
 }
 
 // ---- OBJ ------------------------------------------------------------------------------------
 
-Model LoadObj(std::span<const char> bytes) {
+// An OBJ colour channel: 0..1, or 0..255 from exporters that write bytes.
+uint32_t ObjColor(const double* rgb) {
+    const double scale = rgb[0] > 1 || rgb[1] > 1 || rgb[2] > 1 ? 1 : 255;
+    const auto channel = [scale](double v) { return BYTE(std::clamp(v * scale + 0.5, 0.0, 255.0)); };
+    return 0xff000000u | RGB(channel(rgb[0]), channel(rgb[1]), channel(rgb[2]));
+}
+
+// Tinkercad names its materials "color_<decimal 0xRRGGBB>", so the colour survives without the
+// .mtl file (which often gets left behind when only the .obj is copied).
+uint32_t ColorFromMaterialName(string_view name) {
+    if (!name.starts_with("color_") || name.size() > 6 + 8) return 0;
+    uint32_t value{};
+    const auto [end, error] = std::from_chars(name.data() + 6, name.data() + name.size(), value);
+    if (error != std::errc{} || end != name.data() + name.size() || value > 0xFFFFFF) return 0;
+    return 0xff000000u | RGB((value >> 16) & 255, (value >> 8) & 255, value & 255);
+}
+
+// Reads the diffuse colours ("newmtl name" ... "Kd r g b") of a material library next to the OBJ.
+void ReadMaterials(const std::filesystem::path& file, std::unordered_map<std::string, uint32_t>& colors) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file, error);
+    if (error || size > 16u << 20) return;
+    std::ifstream in(file, std::ios::binary);
+    std::string data(size_t(size), '\0');
+    if (!in.read(data.data(), std::streamsize(size))) return;
+    std::string current;
+    string_view text(data);
+    while (!text.empty()) {
+        const size_t end = std::min(text.find('\n'), text.size());
+        string_view line = text.substr(0, end);
+        text.remove_prefix(std::min(end + 1, text.size()));
+        while (!line.empty() && (line.back() == '\r' || XmlScanner::IsSpace(line.back()))) line.remove_suffix(1);
+        while (!line.empty() && XmlScanner::IsSpace(line.front())) line.remove_prefix(1);
+        if (line.starts_with("newmtl") && line.size() > 6 && XmlScanner::IsSpace(line[6])) {
+            line.remove_prefix(6);
+            while (!line.empty() && XmlScanner::IsSpace(line.front())) line.remove_prefix(1);
+            current = std::string(line);
+        } else if (line.starts_with("Kd") && line.size() > 2 && XmlScanner::IsSpace(line[2]) && !current.empty()) {
+            line.remove_prefix(2);
+            double rgb[3]{};
+            int count = 0;
+            while (count < 3) {
+                while (!line.empty() && XmlScanner::IsSpace(line.front())) line.remove_prefix(1);
+                size_t n = 0;
+                while (n < line.size() && !XmlScanner::IsSpace(line[n])) ++n;
+                if (!n || !Number(line.substr(0, n), rgb[count])) break;
+                line.remove_prefix(n);
+                ++count;
+            }
+            if (count == 3) colors[current] = ObjColor(rgb);
+        }
+    }
+}
+
+// `folder` is where material libraries ("mtllib") are looked up; empty skips them.
+Model LoadObj(std::span<const char> bytes, bool loadColors, const std::filesystem::path& folder) {
     Model result;
     result.format = L"OBJ";
     std::vector<stl::Point> vertices;
+    std::vector<uint32_t> vertexColors;                  // per vertex, 0 = none (only with loadColors)
+    std::unordered_map<std::string, uint32_t> materials;  // material name -> diffuse colour
+    uint32_t material = 0;                                // colour of the current "usemtl"
+    auto& colors = result.mesh.colors;
+    bool anyColor = false;
     std::wstring partName;
     size_t partStart = 0;
     const auto closePart = [&] {
         const size_t count = result.mesh.triangles.size() - partStart;
         if (count) {
-            result.parts.push_back({partName.empty() ? L"物件 " + std::to_wstring(result.parts.size() + 1) : partName,
+            result.parts.push_back({partName.empty() ? ObjectName(result.parts.size() + 1) : partName,
                                     partStart, count});
         }
         partStart = result.mesh.triangles.size();
@@ -1013,49 +1082,79 @@ Model LoadObj(std::span<const char> bytes) {
         string_view rest = line;
         const auto keyword = next(rest);
         if (keyword == "v") {
+            // x y z, then r g b only when colours are loaded (otherwise just counted).
             double values[7]{};
             int count = 0;
             for (string_view token; count < 7 && !(token = next(rest)).empty(); ++count)
-                if (!Number(token, values[count])) Fail("OBJ 頂點座標無效。");
-            if (count < 3) Fail("OBJ 頂點座標不完整。");
+                if ((loadColors || count < 3) && !Number(token, values[count])) Fail(IDS_ERR_OBJ_VERTEX);
+            if (count < 3) Fail(IDS_ERR_OBJ_VERTEX_INCOMPLETE);
             if (count >= 6) result.hasColor = true;   // "v x y z r g b" vertex colours
             // OBJ is Y-up; the viewer (like STL and 3MF) is Z-up.
             vertices.push_back({float(values[0]), float(-values[2]), float(values[1])});
+            if (loadColors) vertexColors.push_back(count >= 6 ? ObjColor(values + 3) : 0);
         } else if (keyword == "f") {
             face.clear();
             for (string_view token; !(token = next(rest)).empty();) {
                 long long index = 0;
                 const auto slash = token.find('/');
-                if (!Number(token.substr(0, slash), index) || index == 0) Fail("OBJ 面的頂點索引無效。");
+                if (!Number(token.substr(0, slash), index) || index == 0) Fail(IDS_ERR_OBJ_INDEX);
                 index = index < 0 ? static_cast<long long>(vertices.size()) + index : index - 1;
-                if (index < 0 || size_t(index) >= vertices.size()) Fail("OBJ 面參照了不存在的頂點。");
+                if (index < 0 || size_t(index) >= vertices.size()) Fail(IDS_ERR_OBJ_MISSING_VERTEX);
                 face.push_back(uint32_t(index));
             }
-            for (size_t i = 2; i < face.size(); ++i)   // fan-triangulate polygons
+            for (size_t i = 2; i < face.size(); ++i) {   // fan-triangulate polygons
                 AddTriangle(result.mesh, vertices[face[0]], vertices[face[i - 1]], vertices[face[i]]);
+                if (!loadColors) continue;
+                // Vertex colours win over the material colour.
+                std::array<uint32_t, 3> corner{vertexColors[face[0]], vertexColors[face[i - 1]], vertexColors[face[i]]};
+                for (auto& c : corner) if (!c) c = material;
+                anyColor = anyColor || corner[0] || corner[1] || corner[2];
+                colors.push_back(corner);
+            }
         } else if (keyword == "o" || keyword == "g") {
             closePart();
             while (!rest.empty() && XmlScanner::IsSpace(rest.front())) rest.remove_prefix(1);
             partName = Widen(rest);
-        } else if (keyword == "usemtl" || keyword == "mtllib") {
+        } else if (keyword == "usemtl") {
             result.hasColor = true;
+            if (!loadColors) continue;
+            while (!rest.empty() && XmlScanner::IsSpace(rest.front())) rest.remove_prefix(1);
+            const auto found = materials.find(std::string(rest));
+            material = found != materials.end() ? found->second : ColorFromMaterialName(rest);
+        } else if (keyword == "mtllib") {
+            result.hasColor = true;
+            while (!rest.empty() && XmlScanner::IsSpace(rest.front())) rest.remove_prefix(1);
+            if (loadColors && !folder.empty() && !rest.empty()) {
+                // One file name (which may contain spaces), or several separated by spaces.
+                const auto library = folder / std::filesystem::path(Widen(rest));
+                std::error_code error;
+                if (std::filesystem::is_regular_file(library, error)) {
+                    ReadMaterials(library, materials);
+                } else {
+                    for (string_view names = rest; !names.empty();) {
+                        const auto name = next(names);
+                        if (!name.empty()) ReadMaterials(folder / std::filesystem::path(Widen(name)), materials);
+                    }
+                }
+            }
         }
     }
     closePart();
-    if (result.mesh.triangles.empty()) Fail("這個 OBJ 沒有三角面。");
+    if (result.mesh.triangles.empty()) Fail(IDS_ERR_OBJ_EMPTY);
+    if (!anyColor) colors.clear();
     return result;
 }
 
 // ---- PLY ------------------------------------------------------------------------------------
 
-Model LoadPly(std::span<const char> bytes) {
+Model LoadPly(std::span<const char> bytes, bool loadColors) {
     Model result;
     result.format = L"PLY";
     string_view text(bytes.data(), bytes.size());
     const size_t headerEnd = text.find("end_header");
-    if (!text.starts_with("ply") || headerEnd == string_view::npos) Fail("PLY 標頭不完整。");
+    if (!text.starts_with("ply") || headerEnd == string_view::npos) Fail(IDS_ERR_PLY_HEADER);
     size_t bodyStart = text.find('\n', headerEnd);
-    if (bodyStart == string_view::npos) Fail("PLY 標頭不完整。");
+    if (bodyStart == string_view::npos) Fail(IDS_ERR_PLY_HEADER);
     ++bodyStart;
 
     enum class Encoding { Ascii, Little, Big } encoding = Encoding::Ascii;
@@ -1070,7 +1169,7 @@ Model LoadPly(std::span<const char> bytes) {
         if (t == "uint" || t == "uint32") return 6;
         if (t == "float" || t == "float32") return 7;
         if (t == "double" || t == "float64") return 8;
-        Fail("PLY 屬性型別不支援。");
+        Fail(IDS_ERR_PLY_TYPE);
     };
     string_view header = text.substr(0, headerEnd);
     while (!header.empty()) {
@@ -1122,7 +1221,7 @@ Model LoadPly(std::span<const char> bytes) {
     const auto readBinary = [&](int type) -> double {
         static constexpr int sizes[] = {0, 1, 1, 2, 2, 4, 4, 4, 8};
         const int n = sizes[type];
-        if (end - at < n) Fail("PLY 資料不完整。");
+        if (end - at < n) Fail(IDS_ERR_PLY_INCOMPLETE);
         unsigned char raw[8];
         std::memcpy(raw, at, size_t(n));
         at += n;
@@ -1142,19 +1241,37 @@ Model LoadPly(std::span<const char> bytes) {
         while (at < end && (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n')) ++at;
         double v{};
         const auto [next, error] = std::from_chars(at, end, v);
-        if (error != std::errc{}) Fail("PLY 資料無效。");
+        if (error != std::errc{}) Fail(IDS_ERR_PLY_INVALID);
         at = next;
         return v;
     };
     const auto read = [&](int type) { return encoding == Encoding::Ascii ? readAscii() : readBinary(type); };
 
+    // Colour channel of a property: 0 red, 1 green, 2 blue, -1 none. Bytes are 0..255; floats 0..1.
+    const auto channelOf = [](const std::string& name) {
+        const auto lower = Lower(name);
+        if (lower == "red" || lower == "r" || lower == "diffuse_red") return 0;
+        if (lower == "green" || lower == "g" || lower == "diffuse_green") return 1;
+        if (lower == "blue" || lower == "b" || lower == "diffuse_blue") return 2;
+        return -1;
+    };
+    const auto toByte = [](double v, int type) {
+        if (type >= 7) v *= 255;                       // float / double
+        else if (type == 4 || type == 6) v /= 257;     // 16-bit and wider: scale down from 0..65535
+        return BYTE(std::clamp(v + (type >= 7 ? 0.5 : 0.0), 0.0, 255.0));
+    };
     std::vector<stl::Point> vertices;
+    std::vector<uint32_t> vertexColors;   // per vertex, 0 = none (only with loadColors)
+    auto& colors = result.mesh.colors;
+    bool anyColor = false;
     std::vector<uint32_t> face;
     for (const auto& element : elements) {
         const bool isVertex = element.name == "vertex", isFace = element.name == "face";
         if (isVertex) vertices.reserve(std::min<size_t>(element.count, 8'000'000));
         for (size_t i = 0; i < element.count; ++i) {
             stl::Point p{};
+            BYTE rgb[3]{};
+            bool colored = false;
             face.clear();
             for (const auto& property : element.properties) {
                 if (property.list) {
@@ -1171,28 +1288,46 @@ Model LoadPly(std::span<const char> bytes) {
                         else if (property.name == "y") p.y = float(v);
                         else if (property.name == "z") p.z = float(v);
                     }
+                    if (loadColors && (isVertex || isFace)) {
+                        if (const int c = channelOf(property.name); c >= 0) {
+                            rgb[c] = toByte(v, property.type);
+                            colored = true;
+                        }
+                    }
                 }
             }
-            if (isVertex) vertices.push_back(p);
+            const uint32_t color = colored ? 0xff000000u | RGB(rgb[0], rgb[1], rgb[2]) : 0;
+            if (isVertex) {
+                vertices.push_back(p);
+                if (loadColors) vertexColors.push_back(color);
+            }
             if (isFace) {
                 for (const auto index : face)
-                    if (index >= vertices.size()) Fail("PLY 面參照了不存在的頂點。");
-                for (size_t k = 2; k < face.size(); ++k)
+                    if (index >= vertices.size()) Fail(IDS_ERR_PLY_MISSING_VERTEX);
+                for (size_t k = 2; k < face.size(); ++k) {
                     AddTriangle(result.mesh, vertices[face[0]], vertices[face[k - 1]], vertices[face[k]]);
+                    if (!loadColors) continue;
+                    // A face colour wins over the vertex colours.
+                    const std::array<uint32_t, 3> corner = color ? std::array<uint32_t, 3>{color, color, color}
+                        : std::array<uint32_t, 3>{vertexColors[face[0]], vertexColors[face[k - 1]], vertexColors[face[k]]};
+                    anyColor = anyColor || corner[0] || corner[1] || corner[2];
+                    colors.push_back(corner);
+                }
             }
         }
     }
-    if (result.mesh.triangles.empty()) Fail("這個 PLY 沒有三角面。");
+    if (result.mesh.triangles.empty()) Fail(IDS_ERR_PLY_EMPTY);
+    if (!anyColor) colors.clear();
     return result;
 }
 
 // ---- STL ------------------------------------------------------------------------------------
 
-Model LoadStl(std::span<const char> bytes, stl::Limits limits) {
+Model LoadStl(std::span<const char> bytes, stl::Limits limits, bool loadColors) {
     Model result;
     result.format = L"STL";
     stl::StlInfo info;
-    result.mesh = stl::Parse(bytes, &info, limits);   // already normalised
+    result.mesh = stl::Parse(bytes, &info, limits, loadColors);   // already normalised
     result.hasColor = info.color;
     if (info.solids.size() > 1) {
         for (size_t i = 0; i < info.solids.size(); ++i) {
@@ -1200,7 +1335,7 @@ Model LoadStl(std::span<const char> bytes, stl::Limits limits) {
             const size_t last = i + 1 < info.solids.size() ? info.solids[i + 1].first : result.mesh.triangles.size();
             if (last <= first) continue;
             const auto& name = info.solids[i].name;
-            result.parts.push_back({name.empty() ? L"物件 " + std::to_wstring(result.parts.size() + 1) : Widen(name),
+            result.parts.push_back({name.empty() ? ObjectName(result.parts.size() + 1) : Widen(name),
                                     first, last - first});
         }
     }
@@ -1264,8 +1399,8 @@ std::string ReadFirstPlateImage(IStream& stream, unsigned requested) {
 
 Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUnpacked, stl::Limits limits,
            bool loadColors) {
-    if (bytes.empty()) throw std::runtime_error("這個檔案是空的。");
-    if (bytes.size() > limits.bytes) throw stl::TooLarge("檔案超過大小上限。", 0, bytes.size());
+    if (bytes.empty()) throw std::runtime_error(lang::Utf8(IDS_ERR_EMPTY_FILE));
+    if (bytes.size() > limits.bytes) throw stl::TooLarge(lang::Utf8(IDS_ERR_FILE_TOO_LARGE), 0, bytes.size());
     struct LimitScope {
         explicit LimitScope(size_t faces) { faceLimit = faces; }
         ~LimitScope() { faceLimit = stl::MaxFaces; }
@@ -1284,11 +1419,12 @@ Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUn
                          (start.starts_with("v ") || start.find("\nv ") != string_view::npos);
         ext = head.starts_with("PK\x03\x04") ? "3mf" : head.starts_with("ply") ? "ply" : obj ? "obj" : "stl";
     }
-    Model result = ext == "3mf" ? Load3mf(bytes, maxUnpacked, loadColors) : ext == "obj" ? LoadObj(bytes) : ext == "ply" ? LoadPly(bytes)
-                                                                                     : LoadStl(bytes, limits);
+    Model result = ext == "3mf" ? Load3mf(bytes, maxUnpacked, loadColors) : ext == "obj" ? LoadObj(bytes, loadColors, std::filesystem::path(path).parent_path())
+                 : ext == "ply" ? LoadPly(bytes, loadColors)
+                                                                                     : LoadStl(bytes, limits, loadColors);
     if (result.sliced && result.mesh.triangles.empty()) return result;
     if (result.format != L"STL") stl::Normalize(result.mesh);
-    if (result.parts.empty()) result.parts.push_back({L"模型", 0, result.mesh.triangles.size()});
+    if (result.parts.empty()) result.parts.push_back({lang::Text(IDS_MODEL), 0, result.mesh.triangles.size()});
     const auto& mesh = result.mesh;
     for (auto& part : result.parts) {
         const float inf = std::numeric_limits<float>::infinity();
@@ -1306,5 +1442,12 @@ Model Load(const std::wstring& path, std::span<const char> bytes, uint64_t maxUn
         part.size[2] = (hi.z - lo.z) * mesh.diameter;
     }
     return result;
+}
+
+std::wstring DialogFilter() {
+    using namespace std::string_literals;
+    return lang::Text(IDS_FILTER_MODELS) + L" (*.stl;*.3mf;*.obj;*.ply)\0*.stl;*.3mf;*.obj;*.ply\0"s +
+           L"STL (*.stl)\0*.stl\0" L"3MF (*.3mf)\0*.3mf\0" L"OBJ (*.obj)\0*.obj\0" L"PLY (*.ply)\0*.ply\0"s +
+           lang::Text(IDS_FILTER_ALL) + L" (*.*)\0*.*\0"s;
 }
 }

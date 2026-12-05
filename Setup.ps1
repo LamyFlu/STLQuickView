@@ -23,6 +23,8 @@ $bindings = "SystemFileAssociations\.stl\ShellEx"
 $previewBinding = "$bindings\$previewType"
 $thumbnailBinding = "$bindings\$thumbnailType"
 $plateThumbnailBinding = ".3mf\ShellEx\$thumbnailType"
+# Model thumbnails for OBJ and PLY, like STL.
+$extraThumbnailBindings = '.obj', '.ply' | ForEach-Object { "SystemFileAssociations\$_\ShellEx\$thumbnailType" }
 # Preview pane for the other model formats, on the per-user extension keys.
 $extraPreviewBindings = '.3mf', '.obj', '.ply' | ForEach-Object { "$_\ShellEx\$previewType" }
 $installRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'StlQuickView'
@@ -116,6 +118,7 @@ if ($Uninstall) {
     Remove-Binding $previewBinding $preview
     Remove-Binding $thumbnailBinding $thumbnail
     Remove-Binding $plateThumbnailBinding $plateThumbnail
+    foreach ($binding in $extraThumbnailBindings) { Remove-Binding $binding $thumbnail }
     foreach ($binding in $extraPreviewBindings) { Remove-Binding $binding $preview }
     Remove-Value $previewList $preview
     Remove-Value 'Software\RegisteredApplications' 'STL Quick View'
@@ -167,6 +170,10 @@ if ($Thumbnails) {
     Register-Handler $thumbnail 'STL Quick View Thumbnail' $dll
     Set-Value "$classes\$progId\ShellEx\$thumbnailType" '' $thumbnail
     Set-Value "$classes\$thumbnailBinding" '' $thumbnail
+    foreach ($binding in $extraThumbnailBindings) {
+        $existing = Get-Value $user "$classes\$binding"
+        if (-not $existing -or $existing -eq $thumbnail) { Set-Value "$classes\$binding" '' $thumbnail }
+    }
     $existingPlateThumbnail = Get-Value $user "$classes\$plateThumbnailBinding"
     if (-not $existingPlateThumbnail -or $existingPlateThumbnail -eq $plateThumbnail) {
         Register-Handler $plateThumbnail 'STL Quick View 3MF Plate Thumbnail' $dll
@@ -176,6 +183,7 @@ if ($Thumbnails) {
     }
 } else {
     Remove-Binding $thumbnailBinding $thumbnail
+    foreach ($binding in $extraThumbnailBindings) { Remove-Binding $binding $thumbnail }
     Remove-Binding "$progId\ShellEx\$thumbnailType" $thumbnail
     $user.DeleteSubKeyTree("$classes\CLSID\$thumbnail", $false)
     Remove-Binding $plateThumbnailBinding $plateThumbnail

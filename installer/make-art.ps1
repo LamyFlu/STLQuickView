@@ -57,7 +57,7 @@ $g.FillEllipse((New-Object Drawing.SolidBrush (Rgb 0 0 0 60)), 44, 170, 80, 12)
 Draw-Cube $g 84 124 44
 $center = New-Object Drawing.StringFormat; $center.Alignment = 'Center'
 $g.DrawString('STL Quick View', (New-Object Drawing.Font 'Segoe UI Semibold', 12, ([Drawing.FontStyle]::Regular), ([Drawing.GraphicsUnit]::Pixel)), (New-Object Drawing.SolidBrush ([Drawing.Color]::White)), (New-Object Drawing.RectangleF 0, 214, 168, 22), $center)
-$g.DrawString('3D 模型快速檢視', (New-Object Drawing.Font 'Microsoft JhengHei UI', 11, ([Drawing.FontStyle]::Regular), ([Drawing.GraphicsUnit]::Pixel)), (New-Object Drawing.SolidBrush (Rgb 168 189 210)), (New-Object Drawing.RectangleF 0, 238, 168, 20), $center)
+$g.DrawString('STL · 3MF · OBJ · PLY', (New-Object Drawing.Font 'Segoe UI', 11, ([Drawing.FontStyle]::Regular), ([Drawing.GraphicsUnit]::Pixel)), (New-Object Drawing.SolidBrush (Rgb 168 189 210)), (New-Object Drawing.RectangleF 0, 238, 168, 20), $center)
 $g.FillRectangle((New-Object Drawing.SolidBrush $Cyan), 168, 0, 3, 312)
 $bmp.Save((Join-Path $out 'dialog.bmp'), [Drawing.Imaging.ImageFormat]::Bmp)
 $g.Dispose(); $bmp.Dispose()

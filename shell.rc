@@ -1,5 +1,6 @@
 #include <winver.h>
 #include "version.h"
+#include "strings.h"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION STLQV_VERSION_COMMA
@@ -25,3 +26,6 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+#include "lang/en-US.rc"
+#include "lang/zh-TW.rc"
