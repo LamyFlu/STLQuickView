@@ -181,7 +181,7 @@ public:
 
         // Mesh.
         const auto light = Lights();
-        const auto model = scene.model;
+        const auto model = stl::ShadeColor(scene.model);
         frame.material[0] = GetRValue(model) / 255.f;
         frame.material[1] = GetGValue(model) / 255.f;
         frame.material[2] = GetBValue(model) / 255.f;

@@ -138,6 +138,36 @@ void DeleteValue(const wchar_t* key, const wchar_t* name) {
 bool ForAllUsers(MSIHANDLE install) { return Property(install, L"CustomActionData") == L"1"; }
 }
 
+// The new setup is started from the custom-action process, which Windows does not let put a window
+// in front, and this setup closes right after: the Chinese window would open behind other windows.
+// Wait for it (while this setup's window still has the foreground) and hand the foreground over,
+// by joining the input of the window in front for the moment of the switch.
+void BringToFront(DWORD processId) {
+    struct Search { DWORD process; HWND found; };
+    for (int attempt = 0; attempt < 100; ++attempt) {   // up to about 10 seconds
+        Search search{processId, nullptr};
+        EnumWindows([](HWND window, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Search*>(data);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(window, &owner);
+            if (owner != s.process || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
+            s.found = window;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&search));
+        if (search.found) {
+            const HWND front = GetForegroundWindow();
+            const DWORD frontThread = front ? GetWindowThreadProcessId(front, nullptr) : 0;
+            const DWORD self = GetCurrentThreadId();
+            const bool joined = frontThread && frontThread != self && AttachThreadInput(self, frontThread, TRUE);
+            SetForegroundWindow(search.found);
+            BringWindowToTop(search.found);
+            if (joined) AttachThreadInput(self, frontThread, FALSE);
+            return;
+        }
+        Sleep(100);
+    }
+}
+
 // Language page, Traditional Chinese chosen: starts the installer again with the embedded
 // Chinese transform (build-msi.ps1 stores it as "zhTW") and marks this one to close quietly.
 extern "C" __declspec(dllexport) UINT WINAPI RelaunchInChinese(MSIHANDLE install) {
@@ -151,6 +181,7 @@ extern "C" __declspec(dllexport) UINT WINAPI RelaunchInChinese(MSIHANDLE install
     if (!CreateProcessW(msiexec.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
         return ERROR_SUCCESS;   // stays in English
     AllowSetForegroundWindow(process.dwProcessId);
+    BringToFront(process.dwProcessId);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     MsiSetPropertyW(install, L"QV_RELAUNCHED", L"1");

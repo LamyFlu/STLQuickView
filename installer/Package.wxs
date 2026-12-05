@@ -78,6 +78,8 @@
              for all users (ALLUSERS=1, Windows asks for administrator rights). A new install picks
              it on the welcome page; an upgrade keeps the scope of the installed version. -->
         <Property Id="QV_SCOPE" Value="user" />
+        <!-- Shown version, with a pre-release tag such as "2.0.0 Beta" (ProductVersion is numbers only). -->
+        <Property Id="QV_VERSION" Value="$(VersionLabel)" />
         <!-- First page: setup language. Chinese Windows display languages start on Chinese. -->
         <Property Id="QV_LANG" Value="en" />
         <SetProperty Id="QV_LANG" Value="zh" Before="CostInitialize" Sequence="ui"

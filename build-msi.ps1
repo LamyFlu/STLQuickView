@@ -13,6 +13,7 @@ $WixPath = (Get-Item -LiteralPath $WixPath).FullName
 
 $versionFile = Join-Path $PSScriptRoot 'VERSION'
 $version = (Get-Content -LiteralPath $versionFile -TotalCount 1).Trim()
+if ($Bump -and $version -match '-') { throw "-Bump works on plain versions; edit VERSION by hand ('$version')." }
 if ($Bump) {
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION must look like 1.2.3 (found '$version')." }
     [int[]]$v = $version.Split('.')
@@ -25,6 +26,12 @@ if ($Bump) {
     Set-Content -LiteralPath $versionFile -Value $version -Encoding ascii
     Write-Host "VERSION -> $version"
 }
+
+# The MSI version is the numbers only (2.0.0-beta installs as 2.0.0 and is shown as "2.0.0 Beta").
+if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z]+))?$') { throw "VERSION must look like 1.2.3 or 1.2.3-beta (found '$version')." }
+$msiVersion = $Matches[1]
+$label = $msiVersion
+if ($Matches[2]) { $label += ' ' + $Matches[2].Substring(0, 1).ToUpperInvariant() + $Matches[2].Substring(1) }
 
 # Windows Installer automation (late-bound COM).
 function Invoke-Com($object, [string]$name, [object[]]$arguments = @(), [string]$kind = 'InvokeMethod') {
@@ -48,7 +55,7 @@ try {
             'build', '-arch', 'x64', '-ext', 'WixToolset.UI.wixext', '-culture', $language.Culture,
             '-loc', "installer\$($language.Culture).wxl", '-pdbtype', 'none',
             '-intermediatefolder', "build\wix\$($language.Culture)",
-            '-d', "Version=$version", '-d', "Language=$($language.Language)", '-d', "SummaryCodepage=$($language.SummaryCodepage)",
+            '-d', "Version=$msiVersion", '-d', "VersionLabel=$label", '-d', "Language=$($language.Language)", '-d', "SummaryCodepage=$($language.SummaryCodepage)",
             '-d', "ProductCode=$productCode",
             '-out', $out, 'installer\Package.wxs'
         )

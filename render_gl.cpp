@@ -204,7 +204,7 @@ public:
         const GLfloat fillDiffuse[] = {light.fillDiffuse[0], light.fillDiffuse[1], light.fillDiffuse[2], 1};
         const GLfloat ambient[] = {light.ambient, light.ambient, light.ambient, 1};
         const GLfloat none[] = {0, 0, 0, 1};
-        const auto fg = scene.model;
+        const auto fg = stl::ShadeColor(scene.model);
         const GLfloat material[] = {GetRValue(fg) / 255.f, GetGValue(fg) / 255.f, GetBValue(fg) / 255.f, 1};
         const GLfloat shine[] = {0.35f, 0.35f, 0.35f, 1};
         glLightfv(GL_LIGHT0, GL_POSITION, key);

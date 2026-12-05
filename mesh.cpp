@@ -204,13 +204,46 @@ Mesh Parse(std::span<const char> data, StlInfo* info, Limits limits, bool loadCo
     return mesh;
 }
 
+ThemeMode ReadThemeMode() {
+    DWORD value{}, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"Theme", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS ||
+        value > ThemeCustom)
+        return ThemeAuto;
+    return ThemeMode(value);
+}
+
+COLORREF ReadCustomBackground() {
+    DWORD value{}, size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"Background", RRF_RT_REG_DWORD, nullptr, &value, &size)
+        == ERROR_SUCCESS ? COLORREF(value & 0xffffff) : Palette{}.background;
+}
+
+bool SystemPrefersDark() {
+    DWORD light{}, size = sizeof(light);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) != ERROR_SUCCESS)
+        return true;
+    return light == 0;
+}
+
+Theme MakeTheme(ThemeMode mode, COLORREF customBackground) {
+    const bool dark = mode == ThemeDark || (mode == ThemeAuto && SystemPrefersDark()) ||
+                      (mode == ThemeCustom && IsDarkColor(customBackground));
+    // Dark: graphite chrome, a darker view. Light: near-white chrome, a light grey view. Both keep
+    // the amber accent; on light surfaces a deeper amber is used where it is text or a thin line.
+    Theme theme = dark
+        ? Theme{true, RGB(20, 24, 30), RGB(27, 32, 39), RGB(46, 54, 64), RGB(236, 239, 242), RGB(150, 160, 172),
+                RGB(255, 181, 71), RGB(255, 197, 112), RGB(232, 156, 46), RGB(255, 181, 71), RGB(27, 32, 39)}
+        : Theme{false, RGB(226, 230, 235), RGB(248, 249, 250), RGB(212, 217, 223), RGB(27, 32, 39), RGB(94, 104, 116),
+                RGB(255, 181, 71), RGB(255, 197, 112), RGB(240, 166, 56), RGB(166, 96, 0), RGB(27, 32, 39)};
+    if (mode == ThemeCustom) theme.view = customBackground;
+    return theme;
+}
+
 Palette ReadPalette() {
     Palette palette;
+    palette.background = MakeTheme(ReadThemeMode(), ReadCustomBackground()).view;
     DWORD size = sizeof(DWORD);
-    const auto background = RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"Background", RRF_RT_REG_DWORD,
-                                         nullptr, &palette.background, &size);
-    if (background != ERROR_SUCCESS) palette.background = Palette{}.background;
-    size = sizeof(DWORD);
     const auto model = RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"Model", RRF_RT_REG_DWORD,
                                     nullptr, &palette.model, &size);
     if (model != ERROR_SUCCESS) palette.model = Palette{}.model;
@@ -273,10 +306,11 @@ Frame Render(const Mesh& mesh, int width, int height, const View& view,
         if (magnitude <= 0) continue;
         const float light = float(0.38 + 0.62 * std::clamp(std::abs(
             (0.32 * normal.x + 0.53 * normal.y + 0.78 * normal.z) / magnitude), 0.0, 1.0));
-        std::array<uint32_t, 3> colors{palette.model, palette.model, palette.model};
+        const uint32_t model = ShadeColor(palette.model);
+        std::array<uint32_t, 3> colors{model, model, model};
         if (!mesh.colors.empty()) {
             for (size_t corner = 0; corner < colors.size(); ++corner)
-                if (const auto color = mesh.colors[faceIndex][corner]) colors[corner] = color & 0xffffff;
+                if (const auto color = mesh.colors[faceIndex][corner]) colors[corner] = ShadeColor(color & 0xffffff);
         }
         const bool gradient = colors[0] != colors[1] || colors[0] != colors[2];
         const auto lit = [&](float r, float g, float b) {

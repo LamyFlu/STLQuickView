@@ -15,7 +15,7 @@
     <String Id="MeshTypeName" Value="3D 模型" />
     <String Id="AppDescription" Value="快速檢視 STL、3MF、OBJ、PLY 3D 模型。" />
     <String Id="DialogTitle" Value="[ProductName] 安裝程式" />
-    <String Id="VersionLine" Value="版本 [ProductVersion]" />
+    <String Id="VersionLine" Value="版本 [QV_VERSION]" />
     <String Id="WelcomeDescription" Value="安裝會加入 STL 檢視器、檔案總管預覽與模型縮圖。" />
     <String Id="ScopeLabel" Value="安裝對象：" />
     <String Id="ScopeUser" Value="只為我安裝（不需系統管理員權限）" />

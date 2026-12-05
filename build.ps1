@@ -2,10 +2,16 @@ param([switch]$Installer)
 
 $ErrorActionPreference = 'Stop'
 
-# VERSION is the single source of the product version (major.minor.patch).
+# VERSION is the single source of the product version: major.minor.patch, optionally with a
+# pre-release tag (2.0.0-beta). Windows file and MSI versions use the numbers; the tag is shown
+# in the title ("2.0.0 Beta") and the file names.
 $version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -TotalCount 1).Trim()
-if ($version -notmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,5})$') { throw "VERSION must look like 1.2.3 (found '$version')." }
-$parts = $version.Split('.')
+if ($version -notmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,5})(?:-([0-9A-Za-z]+))?$') {
+    throw "VERSION must look like 1.2.3 or 1.2.3-beta (found '$version')."
+}
+$parts = @($Matches[1], $Matches[2], $Matches[3])
+$label = $parts -join '.'
+if ($Matches[4]) { $label += ' ' + $Matches[4].Substring(0, 1).ToUpperInvariant() + $Matches[4].Substring(1) }
 $buildDir = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 $header = @"
@@ -14,6 +20,7 @@ $header = @"
 #define STLQV_VERSION_COMMA $($parts[0]),$($parts[1]),$($parts[2]),0
 #define STLQV_VERSION_STR "$version"
 #define STLQV_VERSION_WSTR L"$version"
+#define STLQV_VERSION_LABEL_WSTR L"$label"
 "@
 Set-Content -LiteralPath (Join-Path $buildDir 'version.h') -Value $header -Encoding ascii
 
@@ -30,4 +37,4 @@ try {
     Pop-Location
     Remove-Item Env:STLQV_VCVARS -ErrorAction SilentlyContinue
 }
-Write-Host "Built STL Quick View $version"
+Write-Host "Built STL Quick View $label"

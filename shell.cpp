@@ -1,4 +1,5 @@
 #include "formats.h"
+#include "render.h"
 #include "strings.h"
 #include <commctrl.h>
 #include <shobjidl.h>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 // These CLSIDs are also used by the registration script.
@@ -23,14 +25,19 @@ constexpr uint64_t ThumbnailUnpacked = 256ull * 1024 * 1024;
 constexpr UINT MaxPictureSide = 1024, MaxRenderSide = 512;
 constexpr stl::View Overview{0.65, 0.62};
 constexpr int Supersample = 2;
-// Explorer previews and thumbnails keep the light-blue model regardless of the viewer setting.
-constexpr stl::Palette ShellPalette{RGB(18, 26, 40), RGB(105, 217, 245)};
+// Explorer previews and thumbnails draw the viewer's default silver-grey model whatever model
+// colour the user picked, so every file looks the same. The preview pane's background follows
+// the viewer's theme (Automatic: the Windows app mode); thumbnails are transparent.
+stl::Palette ShellPalette() { return {stl::ReadPalette().background, stl::Palette{}.model}; }
+// Preview pane text for the background: "paper" or ink, and "pencil"; X/Y/Z in the axis colours.
+COLORREF TextOn(COLORREF background) { return stl::IsDarkColor(background) ? RGB(236, 239, 242) : RGB(27, 32, 39); }
+COLORREF MutedOn(COLORREF background) { return stl::IsDarkColor(background) ? RGB(150, 160, 172) : RGB(94, 104, 116); }
 
 // Renders a fitted, anti-aliased overview. Transparent frames are premultiplied ARGB.
 stl::Frame RenderOverview(const stl::Mesh& mesh, int side, double fill, bool transparent) {
     const auto view = stl::FitView(mesh, Overview, fill);
     const auto frame = stl::Render(mesh, side * Supersample, side * Supersample, view, stl::MaxFaces,
-                                   24'000'000, ShellPalette, transparent);
+                                   24'000'000, ShellPalette(), transparent);
     return stl::Downsample(frame, Supersample);
 }
 std::atomic<long> live{};
@@ -132,6 +139,7 @@ public:
         if (!parent || window) return E_UNEXPECTED;
         error.clear();
         caption.clear();
+        background = ShellPalette().background;
         try {
             std::wstring name;
             const auto bytes = input.ReadBytes(&name);
@@ -211,13 +219,20 @@ private:
         HDC dc = BeginPaint(window, &paint);
         RECT client{};
         GetClientRect(window, &client);
-        SetDCBrushColor(dc, RGB(18, 26, 40));
+        const COLORREF background = preview.background;
+        SetDCBrushColor(dc, background);
         FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        const UINT dpi = GetDpiForWindow(window) ? GetDpiForWindow(window) : 96;
+        const auto font = [&](int weight) {
+            return CreateFontW(-MulDiv(13, int(dpi), 96), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
+        };
+        const HFONT body = font(FW_NORMAL), strong = font(FW_SEMIBOLD);
+        const auto previous = SelectObject(dc, body);
+        SetBkMode(dc, TRANSPARENT);
         if (!preview.error.empty()) {
             InflateRect(&client, -14, 0);
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(223, 235, 246));
+            SetTextColor(dc, MutedOn(background));
             RECT textBounds = client;
             constexpr UINT wrap = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
             DrawTextW(dc, preview.error.c_str(), -1, &textBounds, wrap | DT_CALCRECT);
@@ -225,41 +240,67 @@ private:
             DrawTextW(dc, preview.error.c_str(), -1, &client, wrap);
         } else {
             // Model picture above, size caption below.
-            const UINT dpi = GetDpiForWindow(window);
-            const LONG captionHeight = preview.caption.empty() ? 0 : MulDiv(34, dpi ? dpi : 96, 96);
+            const LONG captionHeight = preview.caption.empty() ? 0 : MulDiv(34, int(dpi), 96);
             const LONG side = std::max(0L, std::min(client.right, client.bottom - captionHeight));
             const LONG x = (client.right - side) / 2, y = std::max(0L, (client.bottom - captionHeight - side) / 2);
             const RECT output{x, y, x + side, y + side};
             SetStretchBltMode(dc, HALFTONE);
             stl::PaintFrame(dc, output, preview.frame);
             if (captionHeight) {
-                const HFONT font = CreateFontW(-MulDiv(13, dpi ? dpi : 96, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
-                const auto previous = SelectObject(dc, font);
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(196, 214, 232));
-                RECT text{8, y + side, client.right - 8, std::min(client.bottom, y + side + captionHeight)};
-                DrawTextW(dc, preview.caption.c_str(), -1, &text,
-                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-                SelectObject(dc, previous);
-                DeleteObject(font);
+                // Centred runs, like the viewer's status bar.
+                LONG total = 0;
+                std::vector<LONG> widths;
+                for (const auto& run : preview.caption) {
+                    SelectObject(dc, run.strong ? strong : body);
+                    SIZE size{};
+                    GetTextExtentPoint32W(dc, run.text.c_str(), int(run.text.size()), &size);
+                    widths.push_back(size.cx);
+                    total += size.cx;
+                }
+                LONG left = std::max(8L, (client.right - total) / 2);
+                const LONG top = y + side, bottom = std::min(client.bottom, y + side + captionHeight);
+                for (size_t i = 0; i < preview.caption.size() && left < client.right - 8; ++i) {
+                    const auto& run = preview.caption[i];
+                    SelectObject(dc, run.strong ? strong : body);
+                    SetTextColor(dc, run.color == CLR_DEFAULT ? TextOn(background)
+                                     : run.color == CLR_NONE ? MutedOn(background) : run.color);
+                    RECT text{left, top, std::min(left + widths[i], client.right - 8), bottom};
+                    DrawTextW(dc, run.text.c_str(), int(run.text.size()), &text,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    left += widths[i];
+                }
             }
         }
+        SelectObject(dc, previous);
+        DeleteObject(body);
+        DeleteObject(strong);
         EndPaint(window, &paint);
         return 0;
     }
 
-    // "X 60 × Y 40 × Z 25", plus the unit only when the file states one (3MF), and the part count.
-    static std::wstring Caption(const model::Model& model) {
+    struct Run { std::wstring text; COLORREF color; bool strong; };
+
+    // "X 60  Y 40  Z 25", plus the unit only when the file states one (3MF), and the part count.
+    static std::vector<Run> Caption(const model::Model& model) {
         const auto number = [](double value) {
             wchar_t text[32]{};
             swprintf_s(text, L"%.4g", value);
             return std::wstring(text);
         };
         const auto& mesh = model.mesh;
-        std::wstring caption = L"X " + number(mesh.width) + L" × Y " + number(mesh.depth) + L" × Z " +
-                               number(mesh.height) + model.unit;
-        if (model.parts.size() > 1) caption += L"   ·   " + lang::Text(IDS_PREVIEW_OBJECTS, {std::to_wstring(model.parts.size())});
+        std::vector<Run> caption;
+        const double dims[3] = {mesh.width, mesh.depth, mesh.height};
+        for (int axis = 0; axis < 3; ++axis) {
+            const auto* c = render::AxisColors[axis];
+            caption.push_back({std::wstring(1, render::AxisNames[axis]),
+                               RGB(BYTE(c[0] * 255), BYTE(c[1] * 255), BYTE(c[2] * 255)), true});
+            caption.push_back({L" " + number(dims[axis]) + (axis < 2 ? L"   " : L""), CLR_DEFAULT, false});
+        }
+        // CLR_DEFAULT: main text colour, CLR_NONE: muted, chosen at paint time for the background.
+        if (!model.unit.empty()) caption.push_back({model.unit, CLR_NONE, false});
+        if (model.parts.size() > 1)
+            caption.push_back({L"      " + lang::Text(IDS_PREVIEW_OBJECTS, {std::to_wstring(model.parts.size())}),
+                               CLR_NONE, false});
         return caption;
     }
 
@@ -268,8 +309,9 @@ private:
     HWND parent{}, window{};
     RECT bounds{};
     stl::Frame frame;
-    std::wstring caption;
+    std::vector<Run> caption;
     std::wstring error;
+    COLORREF background = stl::Palette{}.background;   // the frame's background, read at load
 };
 
 HBITMAP ThumbnailBitmap(UINT width, UINT height, void** bits) {

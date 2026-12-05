@@ -5,6 +5,7 @@
 #include "strings.h"
 #include <commdlg.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -35,7 +36,7 @@ constexpr WORD OpenButton = 101, ResetButton = 102, SettingsButton = 104, AxesCo
                PerspectiveCommand = 111;
 constexpr UINT_PTR AnimTimer = 107;
 // Window title: the product name and the version from the VERSION file.
-constexpr wchar_t AppTitle[] = L"STL Quick View " STLQV_VERSION_WSTR;
+constexpr wchar_t AppTitle[] = L"STL Quick View " STLQV_VERSION_LABEL_WSTR;
 constexpr UINT LoadDone = WM_APP + 1, RendererLost = WM_APP + 2;
 constexpr double Pi = 3.141592653589793, HalfTurn = Pi, QuarterTurn = Pi / 2, FullTurn = 2 * Pi;
 
@@ -76,10 +77,12 @@ constexpr wchar_t CanvasClass[] = L"StlQuickView.Canvas";
 constexpr wchar_t CubeClass[] = L"StlQuickView.Cube";
 constexpr wchar_t SurfaceClass[] = L"StlQuickView.Surface";
 constexpr wchar_t PartsClass[] = L"StlQuickView.Parts";
-constexpr COLORREF Background = RGB(18, 26, 40);
-constexpr COLORREF Panel = RGB(24, 35, 52);
-constexpr COLORREF Primary = RGB(232, 241, 251);
-constexpr COLORREF Secondary = RGB(168, 189, 210);
+// Interface colours (2.0): chrome around the view, text, and a single amber accent - a hot
+// nozzle - kept for the main action, the selection and keyboard focus. Set by ApplyTheme.
+stl::Theme ui = stl::MakeTheme(stl::ThemeDark, 0);
+// Text drawn on the 3D view, which may be lighter or darker than the chrome (custom background).
+constexpr COLORREF PaperOnDark = RGB(236, 239, 242), PencilOnDark = RGB(150, 160, 172);
+constexpr COLORREF InkOnLight = RGB(27, 32, 39), PencilOnLight = RGB(94, 104, 116);
 
 struct LoadResult {
     std::atomic<bool> ready{};
@@ -101,7 +104,8 @@ constexpr RendererOption RendererOptions[] = {
 
 struct App {
     HWND window{}, canvas{}, surface{}, cube{}, parts{}, open{}, reset{}, settings{}, loadColor{};
-    HFONT bodyFont{}, titleFont{};
+    HFONT bodyFont{}, strongFont{}, titleFont{};
+    HWND hotButton{};                  // button under the mouse
     HBRUSH panelBrush{};
     UINT dpi = 96;
     std::unique_ptr<render::Renderer> renderer;   // draws into `surface`; null means CPU fallback
@@ -116,7 +120,9 @@ struct App {
     std::wstring format, fileUnit;     // e.g. L"3MF", L" mm" (empty when the file has no unit)
     int partsScroll{}, partsHover = -2;   // -2: nothing hovered, -1: "全部顯示"
     stl::View view;
-    stl::Palette palette = stl::ReadPalette();
+    stl::Palette palette = stl::ReadPalette();   // background: the theme's view colour
+    UINT themeMode = stl::ReadThemeMode();
+    COLORREF customBackground = stl::ReadCustomBackground();
     std::wstring path, filename, message, queued;
     uint64_t oversizeFaces{}, oversizeBytes{};   // behind the pending "load anyway?" prompt
     bool keepView{};                   // reload after a renderer switch keeps the camera
@@ -148,6 +154,7 @@ struct App {
 void LayoutParts(App& app);
 void Retranslate(App& app);
 void UpdateSettings(App& app);
+void ApplyTheme(App& app);
 
 // Read-only memory mapping of the whole file: no heap copy before parsing.
 class MappedFile {
@@ -194,9 +201,9 @@ std::vector<render::Vertex> BuildVertices(const stl::Mesh& mesh, COLORREF fallba
                                         : stl::Point{0, 0, 1};
         std::array<uint32_t, 3> colors{};
         if (!mesh.colors.empty()) colors = mesh.colors[i];
-        *out++ = {t.a, n, colors[0] ? colors[0] : fallback};
-        *out++ = {t.b, n, colors[1] ? colors[1] : fallback};
-        *out++ = {t.c, n, colors[2] ? colors[2] : fallback};
+        *out++ = {t.a, n, colors[0] ? stl::ShadeColor(colors[0]) : fallback};
+        *out++ = {t.b, n, colors[1] ? stl::ShadeColor(colors[1]) : fallback};
+        *out++ = {t.c, n, colors[2] ? stl::ShadeColor(colors[2]) : fallback};
     }
     return vertices;
 }
@@ -234,6 +241,8 @@ void ReadModel(const std::wstring& path, const std::shared_ptr<LoadResult>& resu
 
 void ShowSurface(App& app) {
     if (app.surface) ShowWindow(app.surface, app.gpuModel ? SW_SHOWNA : SW_HIDE);
+    // A Direct3D flip-model surface covers the view cube until the cube is put back on top.
+    if (app.cube) SetWindowPos(app.cube, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void Refresh(App& app) {
@@ -444,6 +453,16 @@ void DrawTextLine(HDC dc, std::wstring_view text, RECT box, HFONT font, COLORREF
     SelectObject(dc, previous);
 }
 
+int TextWidth(HWND window, HFONT font, std::wstring_view text) {
+    const HDC dc = GetDC(window);
+    const auto previous = SelectObject(dc, font);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, text.data(), int(text.size()), &size);
+    SelectObject(dc, previous);
+    ReleaseDC(window, dc);
+    return size.cx;
+}
+
 // The unit the on-screen numbers are in: a unit stated in the file (3MF) wins over the setting.
 enum class UnitKind { Metric, Inch, Foot };
 
@@ -625,15 +644,43 @@ void PaintCanvas(App& app, HDC dc, RECT bounds) {
     FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     if (app.gpuModel) return;
     const auto center = height / 2;
-    RECT heading{app.Px(24), center - app.Px(54), width - app.Px(24), center + app.Px(6)};
-    RECT detail{app.Px(24), center + app.Px(15), width - app.Px(24), center + app.Px(app.confirmPending ? 85 : 65)};
     const bool idle = app.message.empty();
     const auto bg = app.palette.background;
     const bool dark = 299 * GetRValue(bg) + 587 * GetGValue(bg) + 114 * GetBValue(bg) < 128000;
+    if (idle) {
+        // Nothing open: a dashed build plate with a faint grid is the place to drop a file.
+        const int plateW = std::min(width - app.Px(64), app.Px(520)), plateH = std::min(height - app.Px(48), app.Px(250));
+        if (plateW > app.Px(160) && plateH > app.Px(110)) {
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            const float x = float(width - plateW) / 2, y = float(height - plateH) / 2, r = float(app.Px(12));
+            Gdiplus::GraphicsPath plate;
+            plate.AddArc(x, y, 2 * r, 2 * r, 180, 90);
+            plate.AddArc(x + plateW - 2 * r, y, 2 * r, 2 * r, 270, 90);
+            plate.AddArc(x + plateW - 2 * r, y + plateH - 2 * r, 2 * r, 2 * r, 0, 90);
+            plate.AddArc(x, y + plateH - 2 * r, 2 * r, 2 * r, 90, 90);
+            plate.CloseFigure();
+            const BYTE tone = dark ? 255 : 0;
+            Gdiplus::SolidBrush wash(Gdiplus::Color(dark ? 10 : 12, tone, tone, tone));
+            g.FillPath(&wash, &plate);
+            g.SetClip(&plate);
+            Gdiplus::Pen grid(Gdiplus::Color(dark ? 16 : 20, tone, tone, tone), 1);
+            const float step = float(app.Px(26));
+            for (float gx = x + std::fmod(float(plateW) / 2, step); gx < x + plateW; gx += step) g.DrawLine(&grid, gx, y, gx, y + plateH);
+            for (float gy = y + std::fmod(float(plateH) / 2, step); gy < y + plateH; gy += step) g.DrawLine(&grid, x, gy, x + plateW, gy);
+            g.ResetClip();
+            Gdiplus::Pen edge(Gdiplus::Color(dark ? 110 : 120, tone, tone, tone), float(app.Px(2)) * 0.75f);
+            const Gdiplus::REAL dashes[] = {4, 3};
+            edge.SetDashPattern(dashes, 2);
+            g.DrawPath(&edge, &plate);
+        }
+    }
+    RECT heading{app.Px(24), center - app.Px(54), width - app.Px(24), center + app.Px(6)};
+    RECT detail{app.Px(24), center + app.Px(15), width - app.Px(24), center + app.Px(app.confirmPending ? 85 : 65)};
     DrawTextLine(dc, idle ? lang::Text(IDS_DROP_HINT) : app.filename, heading,
-                 app.titleFont, dark ? Primary : Background, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                 app.titleFont, dark ? PaperOnDark : InkOnLight, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     DrawTextLine(dc, idle ? lang::Text(IDS_DROP_DETAIL) : app.message, detail,
-                 app.bodyFont, dark ? Secondary : Panel, DT_CENTER | DT_WORDBREAK);
+                 app.bodyFont, dark ? PencilOnDark : PencilOnLight, DT_CENTER | DT_WORDBREAK);
 }
 
 LRESULT CALLBACK SurfaceProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -732,20 +779,24 @@ void ToggleGrid(App& app) {
 // Changes apply at once; the main window waits (disabled) until the window closes.
 enum : int {
     SetPerspective = 200, SetAxes, SetGrid, SetUnits, SetUnitNote, SetBackground, SetModel, SetResetColors,
-    SetLanguage, SetRenderer, SetRendererNote, SetAutoColors /* + ColorFormats index */
+    SetLanguage, SetRenderer, SetRendererNote, SetAutoColors /* + ColorFormats index */,
+    SetTheme = 230
 };
 constexpr wchar_t SettingsClass[] = L"StlQuickView.Settings";
 HFONT settingsFont{};
 POINT settingsPosition{LONG_MIN, LONG_MIN};   // kept while the window is rebuilt
 
 // Applies and saves a colour: 1 background, 2 model, 3 restore both defaults.
+// Picking a background switches to the custom theme. Restoring the defaults resets the model
+// colour and the custom background, and keeps the theme.
 void ChangeColor(App& app, HWND owner, int which) {
     const COLORREF oldModel = app.palette.model;
     if (which == 3) {
-        app.palette = {};
+        app.palette.model = stl::Palette{}.model;
+        app.customBackground = stl::Palette{}.background;
     } else {
         static COLORREF custom[16]{};
-        auto& color = which == 1 ? app.palette.background : app.palette.model;
+        auto& color = which == 1 ? app.customBackground : app.palette.model;
         CHOOSECOLORW picker{sizeof(picker)};
         picker.hwndOwner = owner;
         picker.rgbResult = color;
@@ -753,9 +804,14 @@ void ChangeColor(App& app, HWND owner, int which) {
         picker.Flags = CC_FULLOPEN | CC_RGBINIT;
         if (!ChooseColorW(&picker)) return;
         color = picker.rgbResult;
+        if (which == 1) {
+            app.themeMode = stl::ThemeCustom;
+            WriteSetting(L"Theme", app.themeMode);
+            if (app.settingsWindow) SendDlgItemMessageW(app.settingsWindow, SetTheme, CB_SETCURSEL, app.themeMode, 0);
+        }
     }
     const auto background = RegSetKeyValueW(HKEY_CURRENT_USER, stl::SettingsKey, L"Background", REG_DWORD,
-                                            &app.palette.background, sizeof(COLORREF));
+                                            &app.customBackground, sizeof(COLORREF));
     const auto model = RegSetKeyValueW(HKEY_CURRENT_USER, stl::SettingsKey, L"Model", REG_DWORD,
                                        &app.palette.model, sizeof(COLORREF));
     if (background != ERROR_SUCCESS || model != ERROR_SUCCESS)
@@ -763,7 +819,7 @@ void ChangeColor(App& app, HWND owner, int which) {
     if (app.palette.model != oldModel && app.colorsLoaded && !app.loading &&
         app.gpuModel && app.renderer->Api() == L"OpenGL")
         OpenModel(app, app.path, app.extendedLoad, true);
-    Refresh(app);
+    ApplyTheme(app);
 }
 
 // Texts that follow the open file and the running renderer.
@@ -826,15 +882,19 @@ int BuildSettings(App& app, HWND window) {
     label(L"", Inner, y - 2, Width - Margin - 12 - Inner, SetUnitNote);
     y += Row + 10;
 
-    // Colours: a swatch button for each, and the reset.
-    y = group(IDS_GROUP_COLORS, y, 1, 6);
-    label(lang::Text(IDS_MENU_BACKGROUND), Inner, y + 2, 76);
-    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, Inner + 78, y + 1, 44, 24, SetBackground);
-    label(lang::Text(IDS_MENU_MODEL_COLOR), Inner + 138, y + 2, 64);
-    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, Inner + 204, y + 1, 44, 24, SetModel);
-    add(L"BUTTON", lang::Text(IDS_MENU_RESET_COLORS), BS_PUSHBUTTON | WS_TABSTOP, Width - Margin - 12 - 160, y, 160, 26,
+    // Appearance: the theme, then the custom background and the model colour (which no theme changes).
+    y = group(IDS_GROUP_COLORS, y, 2, 8);
+    label(lang::Text(IDS_THEME), Inner, y, Label - 8);
+    combo(column, y, 200, SetTheme, {lang::Text(IDS_THEME_AUTO), lang::Text(IDS_THEME_DARK), lang::Text(IDS_THEME_LIGHT),
+                                     lang::Text(IDS_THEME_CUSTOM)}, app.themeMode);
+    y += Row + 6;
+    label(lang::Text(IDS_MENU_BACKGROUND), Inner, y + 2, Label - 8);
+    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, column, y + 1, 44, 24, SetBackground);
+    label(lang::Text(IDS_MENU_MODEL_COLOR), column + 62, y + 2, 60);
+    add(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, column + 124, y + 1, 44, 24, SetModel);
+    add(L"BUTTON", lang::Text(IDS_MENU_RESET_COLORS), BS_PUSHBUTTON | WS_TABSTOP, Width - Margin - 12 - 140, y, 140, 26,
         SetResetColors);
-    y += Row + 18;
+    y += Row + 20;
 
     // Automatic colour loading, one box per format.
     y = group(IDS_MENU_AUTO_COLORS, y, 1);
@@ -859,7 +919,7 @@ int BuildSettings(App& app, HWND window) {
     y += Row + 22;
 
     // Footer: version and Close.
-    label(lang::Text(IDS_MENU_VERSION, {STLQV_VERSION_WSTR}), Margin + 2, y + 2, 260, -1);
+    label(lang::Text(IDS_MENU_VERSION, {STLQV_VERSION_LABEL_WSTR}), Margin + 2, y + 2, 260, -1);
     add(L"BUTTON", lang::Text(IDS_CLOSE), BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, Width - Margin - 96, y, 96, 28, IDOK);
     return y + 28 + Margin;
 }
@@ -881,7 +941,7 @@ LRESULT CALLBACK SettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-        const COLORREF color = item.CtlID == SetBackground ? app->palette.background : app->palette.model;
+        const COLORREF color = item.CtlID == SetBackground ? app->customBackground : app->palette.model;
         RECT box = item.rcItem;
         FillRect(item.hDC, &box, GetSysColorBrush(COLOR_WINDOW));
         const HBRUSH frame = CreateSolidBrush(GetSysColor((item.itemState & ODS_FOCUS) ? COLOR_HIGHLIGHT : COLOR_BTNSHADOW));
@@ -927,6 +987,11 @@ LRESULT CALLBACK SettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 WriteSetting(L"Renderer", app->rendererChoice);
                 RestartRenderer(*app);
                 UpdateSettings(*app);
+            }
+            if (id == SetTheme && selected() <= stl::ThemeCustom && selected() != app->themeMode) {
+                app->themeMode = selected();
+                WriteSetting(L"Theme", app->themeMode);
+                ApplyTheme(*app);
             }
             if (id == SetLanguage && selected() <= lang::TraditionalChinese && lang::Choice(selected()) != lang::Chosen()) {
                 lang::Choose(lang::Choice(selected()));
@@ -1130,7 +1195,7 @@ void PaintCube(App& app, HWND window, HDC target) {
         }
         const auto& font = *app.cubeFont;
         const auto& centered = *app.cubeFormat;
-        Gdiplus::Pen edge(Gdiplus::Color(150, 14, 28, 44), 1.2f);
+        Gdiplus::Pen edge(Gdiplus::Color(150, 20, 24, 30), 1.2f);
         edge.SetLineJoin(Gdiplus::LineJoinRound);
         for (int i = 0; i < int(ARRAYSIZE(Faces)); ++i) {
             const auto& face = Faces[i];
@@ -1140,8 +1205,8 @@ void PaintCube(App& app, HWND window, HDC target) {
             projection.Corners(face, corners);
             const int tint = int(facing * 40);
             const bool hot = i == app.hoverFace;
-            Gdiplus::SolidBrush fill(hot ? Gdiplus::Color(255, 105, 217, 245)
-                                         : Gdiplus::Color(255, BYTE(116 + tint), BYTE(160 + tint), BYTE(188 + tint)));
+            Gdiplus::SolidBrush fill(hot ? Gdi(ui.accent)
+                                         : Gdiplus::Color(255, BYTE(150 + tint), BYTE(158 + tint), BYTE(170 + tint)));
             g.FillPolygon(&fill, corners, 4);
             g.DrawPolygon(&edge, corners, 4);
             if (facing < 0.12) continue;
@@ -1154,7 +1219,7 @@ void PaintCube(App& app, HWND window, HDC target) {
             Gdiplus::Matrix transform(r.X / Local, r.Y / Local, -u.X / Local, -u.Y / Local, c.X, c.Y);
             g.SetTransform(&transform);
             const BYTE alpha = BYTE(std::clamp((facing - 0.12) / 0.25, 0.0, 1.0) * 255);
-            Gdiplus::SolidBrush ink(Gdiplus::Color(alpha, 16, 30, 46));
+            Gdiplus::SolidBrush ink(Gdi(InkOnLight, alpha));
             // Longer labels (English) are scaled down to fit the face.
             const auto label = lang::Text(face.label);
             Gdiplus::RectF bounds;
@@ -1166,7 +1231,7 @@ void PaintCube(App& app, HWND window, HDC target) {
             g.ResetTransform();
         }
         if (GetFocus() == window) {
-            Gdiplus::Pen focus(Gdiplus::Color(200, 105, 217, 245), 1.5f);
+            Gdiplus::Pen focus(Gdi(ui.accent), 1.5f);
             g.DrawEllipse(&focus, inset, inset, size - 2 * inset, size - 2 * inset);
         }
     }
@@ -1343,7 +1408,7 @@ void PaintParts(App& app, HWND window, HDC target) {
         Gdiplus::LinearGradientBrush backdrop(Gdiplus::Point(0, -1), Gdiplus::Point(0, height + 1), shade(0), shade(height));
         g.FillRectangle(&backdrop, -1, -1, width + 2, height + 2);
 
-        const float radius = float(app.Px(10));
+        const float radius = float(app.Px(8));
         Gdiplus::GraphicsPath card;
         const Gdiplus::RectF box(0.5f, 0.5f, float(width) - 1.5f, float(height) - 1.5f);
         card.AddArc(box.X, box.Y, 2 * radius, 2 * radius, 180, 90);
@@ -1366,8 +1431,8 @@ void PaintParts(App& app, HWND window, HDC target) {
             app.partsSmall = std::make_unique<Gdiplus::Font>(app.partsFamily.get(), float(app.Px(11)),
                                                              Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         }
-        Gdiplus::SolidBrush primary(dark ? Gdi(Primary) : Gdi(RGB(24, 32, 44)));
-        Gdiplus::SolidBrush secondary(dark ? Gdi(Secondary) : Gdi(RGB(80, 92, 108)));
+        Gdiplus::SolidBrush primary(Gdi(dark ? PaperOnDark : InkOnLight));
+        Gdiplus::SolidBrush secondary(Gdi(dark ? PencilOnDark : PencilOnLight));
         Gdiplus::StringFormat leftText, rightText;
         leftText.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         leftText.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
@@ -1391,9 +1456,14 @@ void PaintParts(App& app, HWND window, HDC target) {
         if (l.notice) {
             const float y = float(l.pad + l.sliced) - scroll;
             const float dot = float(app.Px(8));
-            Gdiplus::SolidBrush indicator(app.colorsLoaded ? Gdiplus::Color(255, 100, 207, 148)
-                                                           : Gdiplus::Color(255, 245, 182, 66));
-            g.FillEllipse(&indicator, inset, y + float(app.Px(11)), dot, dot);
+            // Filled green: colours shown. Amber ring: colours available, waiting for "載入顏色".
+            if (app.colorsLoaded) {
+                Gdiplus::SolidBrush indicator(Gdiplus::Color(255, 100, 207, 148));
+                g.FillEllipse(&indicator, inset, y + float(app.Px(11)), dot, dot);
+            } else {
+                Gdiplus::Pen ring(Gdi(dark ? ui.accent : RGB(166, 96, 0)), float(app.Px(2)) * 0.75f);
+                g.DrawEllipse(&ring, inset + 0.75f, y + float(app.Px(11)) + 0.75f, dot - 1.5f, dot - 1.5f);
+            }
             g.DrawString(lang::Text(IDS_HAS_COLOR).c_str(), -1, app.partsBold.get(),
                          Gdiplus::RectF(inset + dot + float(app.Px(8)), y + float(app.Px(3)), float(width) - 2 * inset, float(app.Px(22))),
                          &leftText, &primary);
@@ -1421,12 +1491,12 @@ void PaintParts(App& app, HWND window, HDC target) {
                 const Gdiplus::RectF rowBox(float(app.Px(6)), rowTop + 1, float(width - app.Px(12)), float(l.row - 2));
                 const bool selected = index == app.selectedPart, hover = index == app.partsHover;
                 if (selected || hover) {
-                    Gdiplus::SolidBrush highlight(selected ? Gdiplus::Color(dark ? 70 : 90, 105, 217, 245)
+                    Gdiplus::SolidBrush highlight(selected ? Gdi(ui.accent, BYTE(dark ? 46 : 70))
                                                            : (dark ? Gdiplus::Color(22, 255, 255, 255) : Gdiplus::Color(18, 0, 0, 0)));
                     g.FillRectangle(&highlight, rowBox);
                 }
                 if (selected) {
-                    Gdiplus::SolidBrush accent(Gdiplus::Color(255, 105, 217, 245));
+                    Gdiplus::SolidBrush accent(Gdi(ui.accent));
                     g.FillRectangle(&accent, rowBox.X, rowBox.Y + 4, 3.f, rowBox.Height - 8);
                 }
                 const std::wstring name = index < 0 ? lang::Text(IDS_SHOW_ALL) : app.partList[size_t(index)].name;
@@ -1582,20 +1652,26 @@ void Layout(App& app) {
     RECT box{};
     GetClientRect(app.window, &box);
     const int w = box.right, h = box.bottom;
-    const int canvasTop = app.Px(68), canvasHeight = std::max(0, h - app.Px(114));
+    // Header 56 px, status bar 36 px; the viewport takes the rest.
+    const int canvasTop = app.Px(56), canvasHeight = std::max(0, h - app.Px(92));
     const int buttonsY = canvasTop + canvasHeight / 2 + app.Px(96);   // under the canvas message
+    // Header buttons fit their labels, right-aligned: open, reset, settings.
+    const auto width = [&](unsigned id) { return TextWidth(app.window, app.strongFont, lang::Text(id)) + app.Px(32); };
+    const int settingsW = width(IDS_SETTINGS), resetW = width(IDS_RESET_VIEW), openW = width(IDS_OPEN_MODEL);
+    const int settingsX = w - app.Px(16) - settingsW, resetX = settingsX - app.Px(8) - resetW,
+              openX = resetX - app.Px(8) - openW;
     // Move everything in one batch and without copying the old pixels: during a resize, copied
     // pixels of one owner-drawn button would otherwise land on another (the light-blue "開啟模型"
     // smearing over "重設視角"). Each control is repainted from scratch instead.
     struct Placement { HWND window; HWND after; int x, y, cx, cy; };
     const Placement placements[] = {
-        {app.open, nullptr, w - app.Px(307), app.Px(17), app.Px(98), app.Px(34)},
-        {app.reset, nullptr, w - app.Px(199), app.Px(17), app.Px(93), app.Px(34)},
-        {app.settings, nullptr, w - app.Px(96), app.Px(17), app.Px(76), app.Px(34)},
+        {app.open, nullptr, openX, app.Px(12), openW, app.Px(32)},
+        {app.reset, nullptr, resetX, app.Px(12), resetW, app.Px(32)},
+        {app.settings, nullptr, settingsX, app.Px(12), settingsW, app.Px(32)},
         {app.canvas, nullptr, 0, canvasTop, w, canvasHeight},
-        {app.confirm, HWND_TOP, w / 2 - app.Px(106), buttonsY, app.Px(100), app.Px(34)},
-        {app.cancelLoad, HWND_TOP, w / 2 + app.Px(6), buttonsY, app.Px(100), app.Px(34)},
-        {app.cube, HWND_TOP, w - app.Px(122), app.Px(78), app.Px(110), app.Px(110)},
+        {app.confirm, HWND_TOP, w / 2 - app.Px(106), buttonsY, app.Px(100), app.Px(32)},
+        {app.cancelLoad, HWND_TOP, w / 2 + app.Px(6), buttonsY, app.Px(100), app.Px(32)},
+        {app.cube, HWND_TOP, w - app.Px(122), canvasTop + app.Px(10), app.Px(110), app.Px(110)},
     };
     const auto flags = [](const Placement& p) {
         return UINT(SWP_NOACTIVATE | SWP_NOCOPYBITS | (p.after ? 0 : SWP_NOZORDER));
@@ -1611,13 +1687,17 @@ void Layout(App& app) {
     RedrawWindow(app.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+// One family, three styles: body, body semibold (buttons, values) and the 20 px headline.
 void Fonts(App& app) {
-    if (app.bodyFont) DeleteObject(app.bodyFont);
-    if (app.titleFont) DeleteObject(app.titleFont);
-    app.bodyFont = CreateFontW(-app.Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
-    app.titleFont = CreateFontW(-app.Px(24), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, lang::Text(IDS_FONT).c_str());
+    for (HFONT font : {app.bodyFont, app.strongFont, app.titleFont}) if (font) DeleteObject(font);
+    const auto face = lang::Text(IDS_FONT);
+    const auto make = [&](int size, int weight) {
+        return CreateFontW(-app.Px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                           CLEARTYPE_QUALITY, 0, face.c_str());
+    };
+    app.bodyFont = make(14, FW_NORMAL);
+    app.strongFont = make(14, FW_SEMIBOLD);
+    app.titleFont = make(20, FW_SEMIBOLD);
 }
 
 // Applies a language change: fonts (each language has its own), control captions, and the
@@ -1646,6 +1726,199 @@ void Retranslate(App& app) {
     Refresh(app);
 }
 
+// ---- Chrome: buttons, header, status bar ------------------------------------------------------
+
+// Applies the theme: chrome colours, the view background, the title bar. Only colours change, so
+// this is a repaint; nothing is reloaded. The model colour is left alone.
+void ApplyTheme(App& app) {
+    ui = stl::MakeTheme(stl::ThemeMode(app.themeMode), app.customBackground);
+    app.palette.background = ui.view;
+    if (app.panelBrush) DeleteObject(app.panelBrush);
+    app.panelBrush = CreateSolidBrush(ui.chrome);
+    // Title bar in the chrome colour (Windows 11); dark or light title bar on Windows 10.
+    const BOOL darkTitle = ui.dark;
+    DwmSetWindowAttribute(app.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkTitle, sizeof(darkTitle));
+    const COLORREF caption = ui.chrome, captionText = ui.text;
+    DwmSetWindowAttribute(app.window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+    DwmSetWindowAttribute(app.window, DWMWA_TEXT_COLOR, &captionText, sizeof(captionText));
+    RedrawWindow(app.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    Refresh(app);
+    UpdateSettings(app);
+}
+
+
+// Hover feedback for the owner-drawn buttons.
+LRESULT CALLBACK ButtonHoverProc(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+    auto& app = *reinterpret_cast<App*>(data);
+    if (msg == WM_MOUSEMOVE && app.hotButton != button) {
+        if (app.hotButton) InvalidateRect(app.hotButton, nullptr, FALSE);
+        app.hotButton = button;
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
+        TrackMouseEvent(&track);
+        InvalidateRect(button, nullptr, FALSE);
+    } else if (msg == WM_MOUSELEAVE && app.hotButton == button) {
+        app.hotButton = nullptr;
+        InvalidateRect(button, nullptr, FALSE);
+    }
+    return DefSubclassProc(button, msg, wp, lp);
+}
+
+void RoundedRect(Gdiplus::GraphicsPath& path, Gdiplus::RectF box, float radius) {
+    path.AddArc(box.X, box.Y, 2 * radius, 2 * radius, 180, 90);
+    path.AddArc(box.GetRight() - 2 * radius, box.Y, 2 * radius, 2 * radius, 270, 90);
+    path.AddArc(box.GetRight() - 2 * radius, box.GetBottom() - 2 * radius, 2 * radius, 2 * radius, 0, 90);
+    path.AddArc(box.X, box.GetBottom() - 2 * radius, 2 * radius, 2 * radius, 90, 90);
+    path.CloseFigure();
+}
+
+// Open and "load anyway" are the amber main actions; the others are quiet outlined buttons.
+// "載入顏色" sits on the objects card as a square chip with an amber edge: an action is waiting.
+void DrawButton(App& app, const DRAWITEMSTRUCT& item) {
+    const bool main = item.CtlID == OpenButton || item.CtlID == ConfirmButton;
+    const bool chip = item.CtlID == LoadColorButton;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool hot = item.hwndItem == app.hotButton && !disabled;
+    const bool onViewport = item.CtlID == ConfirmButton || item.CtlID == CancelLoadButton;
+    const RECT& r = item.rcItem;
+    {
+        Gdiplus::Graphics g(item.hDC);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        const bool darkView = stl::IsDarkColor(app.palette.background);
+        Gdiplus::SolidBrush under(Gdi(onViewport ? app.palette.background
+                                      : chip ? (darkView ? RGB(24, 29, 36) : RGB(241, 243, 246)) : ui.chrome));
+        g.FillRectangle(&under, -1, -1, int(r.right) + 2, int(r.bottom) + 2);
+        const Gdiplus::RectF box(0.5f, 0.5f, float(r.right) - 1.5f, float(r.bottom) - 1.5f);
+        Gdiplus::GraphicsPath shape;
+        RoundedRect(shape, box, chip ? 0.5f : float(app.Px(6)));
+        if (main) {
+            Gdiplus::SolidBrush fill(Gdi(pressed ? ui.accentPressed : hot ? ui.accentHover : ui.accent));
+            g.FillPath(&fill, &shape);
+        } else {
+            if (pressed || hot) {
+                Gdiplus::SolidBrush fill(Gdi(pressed ? (ui.dark ? RGB(58, 68, 80) : RGB(198, 204, 212)) : ui.rule));
+                g.FillPath(&fill, &shape);
+            }
+            Gdiplus::Pen edge(Gdi(chip && !disabled ? (darkView ? ui.accent : RGB(166, 96, 0)) : ui.rule), 1);
+            g.DrawPath(&edge, &shape);
+        }
+        if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+            Gdiplus::GraphicsPath ring;
+            RoundedRect(ring, Gdiplus::RectF(2.5f, 2.5f, float(r.right) - 5.5f, float(r.bottom) - 5.5f),
+                        chip ? 0.5f : float(app.Px(4)));
+            Gdiplus::Pen focus(Gdi(main ? ui.ink : ui.accentText), 1.5f);
+            g.DrawPath(&focus, &ring);
+        }
+    }
+    const auto label = lang::Text(chip ? (app.loading ? IDS_LOADING_COLORS : IDS_LOAD_COLORS)
+                                  : item.CtlID == OpenButton ? IDS_OPEN_MODEL : item.CtlID == ConfirmButton ? IDS_CONFIRM_LOAD
+                                  : item.CtlID == CancelLoadButton ? IDS_CANCEL : item.CtlID == ResetButton ? IDS_RESET_VIEW
+                                  : IDS_SETTINGS);
+    DrawTextLine(item.hDC, label, r, app.strongFont,
+                 main ? ui.ink : disabled ? (ui.dark ? RGB(98, 108, 120) : RGB(160, 167, 176))
+                 : chip ? (stl::IsDarkColor(app.palette.background) ? ui.accent : RGB(166, 96, 0)) : ui.text,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// The open file is the headline; the product name stays small beside it.
+void PaintHeader(App& app, HDC dc) {
+    RECT open{};
+    GetWindowRect(app.open, &open);
+    MapWindowPoints(nullptr, app.window, reinterpret_cast<POINT*>(&open), 2);
+    RECT line{app.Px(20), 0, open.left - app.Px(20), app.Px(56)};
+    if (app.filename.empty()) {
+        DrawTextLine(dc, L"STL Quick View", line, app.titleFont, ui.text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        return;
+    }
+    DrawTextLine(dc, L"STL Quick View", line, app.bodyFont, ui.muted, DT_SINGLELINE | DT_VCENTER);
+    line.left += TextWidth(app.window, app.bodyFont, L"STL Quick View") + app.Px(16);
+    if (line.left < line.right)
+        DrawTextLine(dc, app.filename, line, app.titleFont, ui.text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
+// Status bar: separate fields divided by short rules. The size comes first, its X, Y and Z in the
+// colours of the axes in the view; the renderer sits at the right end.
+void PaintStatus(App& app, HDC dc, RECT bar) {
+    struct Run { std::wstring text; HFONT font; COLORREF color; };
+    std::vector<std::vector<Run>> fields;
+    std::wstring rightText;
+    if (app.faces > 0) {
+        const bool single = app.selectedPart >= 0 && size_t(app.selectedPart) < app.partList.size();
+        const auto* part = single ? &app.partList[size_t(app.selectedPart)] : nullptr;
+        if (part) fields.push_back({{part->name, app.strongFont, ui.text}});
+        const double dims[3] = {part ? part->size[0] : app.mesh.width, part ? part->size[1] : app.mesh.depth,
+                                part ? part->size[2] : app.mesh.height};
+        const wchar_t* suffix = UnitSuffix(app);   // a unit stated in the file (3MF) wins over the setting
+        std::vector<Run> size;
+        for (int axis = 0; axis < 3; ++axis) {
+            const auto* c = render::AxisColors[axis];
+            wchar_t value[64]{};
+            swprintf_s(value, L" %.5g%ls", dims[axis], axis < 2 ? L"    " : L"");
+            size.push_back({std::wstring(1, render::AxisNames[axis]), app.strongFont,
+                            RGB(BYTE(c[0] * 255), BYTE(c[1] * 255), BYTE(c[2] * 255))});
+            size.push_back({value, app.bodyFont, ui.text});
+        }
+        if (*suffix) size.push_back({suffix, app.bodyFont, ui.muted});
+        fields.push_back(std::move(size));
+        fields.push_back({{lang::Text(IDS_FOOTER_FACES, {Grouped(part ? part->count : app.faces)}), app.bodyFont, ui.muted}});
+        if (const auto grid = GridFor(app); grid.step > 0)
+            fields.push_back({{lang::Text(IDS_FOOTER_GRID, {FormatLength(grid.step, EffectiveUnit(app)) + suffix}),
+                               app.bodyFont, ui.muted}});
+        std::wstring format = app.format;
+        if (app.hasColor) format += lang::Text(app.colorsLoaded ? IDS_FOOTER_COLORS_LOADED : IDS_FOOTER_COLORS_AVAILABLE);
+        fields.push_back({{format, app.bodyFont, ui.muted}});
+        if (app.sliced) fields.push_back({{lang::Text(IDS_FOOTER_SLICED), app.bodyFont, ui.muted}});
+        if (app.gpuModel) {
+            rightText = app.renderer->Api();
+            if (app.renderer->Software()) rightText += lang::Text(IDS_FOOTER_SOFTWARE);
+        } else {
+            rightText = lang::Text(IDS_FOOTER_CPU);
+        }
+    } else {
+        // The mouse controls, one field each ("·" separates them in the text resource).
+        const std::wstring all = lang::Text(IDS_FOOTER_HINT);
+        for (size_t start = 0; start <= all.size();) {
+            size_t end = all.find(L'·', start);
+            if (end == std::wstring::npos) end = all.size();
+            std::wstring piece = all.substr(start, end - start);
+            while (!piece.empty() && iswspace(piece.front())) piece.erase(piece.begin());
+            while (!piece.empty() && iswspace(piece.back())) piece.pop_back();
+            if (!piece.empty()) fields.push_back({{piece, app.bodyFont, ui.muted}});
+            start = end + 1;
+        }
+    }
+    const int pad = app.Px(14);
+    int limit = bar.right - app.Px(20);
+    SetDCBrushColor(dc, ui.rule);
+    const auto ruleBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto divider = [&](int x) {
+        const RECT mark{x, bar.top + app.Px(11), x + std::max(1, app.Px(1)), bar.bottom - app.Px(11)};
+        FillRect(dc, &mark, ruleBrush);
+    };
+    if (!rightText.empty()) {
+        const int w = TextWidth(app.window, app.bodyFont, rightText);
+        DrawTextLine(dc, rightText, {limit - w, bar.top, limit, bar.bottom}, app.bodyFont, ui.muted, DT_SINGLELINE | DT_VCENTER);
+        limit -= w + pad;
+        divider(limit);
+        limit -= pad;
+    }
+    int x = bar.left + app.Px(20);
+    for (size_t f = 0; f < fields.size() && x < limit; ++f) {
+        if (f) {
+            if (x + 2 * pad >= limit) break;
+            divider(x + pad);
+            x += 2 * pad + std::max(1, app.Px(1));
+        }
+        for (const auto& run : fields[f]) {
+            if (x >= limit) break;
+            const int w = TextWidth(app.window, run.font, run.text);
+            DrawTextLine(dc, run.text, {x, bar.top, std::min(x + w, limit), bar.bottom}, run.font, run.color,
+                         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            x += w;
+        }
+    }
+}
+
 LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -1657,7 +1930,8 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         app->window = window;
         app->dpi = GetDpiForWindow(window);
-        app->panelBrush = CreateSolidBrush(Panel);
+        ui = stl::MakeTheme(stl::ThemeMode(app->themeMode), app->customBackground);
+        app->panelBrush = CreateSolidBrush(ui.chrome);
         Fonts(*app);
         app->canvas = CreateWindowExW(0, CanvasClass, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                                      0, 0, 0, 0, window, nullptr, GetModuleHandleW(nullptr), app);
@@ -1680,6 +1954,9 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                                         0, 0, 0, 0, app->parts, reinterpret_cast<HMENU>(INT_PTR(LoadColorButton)),
                                         nullptr, nullptr);
         if (!app->loadColor) return -1;
+        for (const HWND button : {app->open, app->reset, app->settings, app->confirm, app->cancelLoad, app->loadColor})
+            SetWindowSubclass(button, ButtonHoverProc, 0, reinterpret_cast<DWORD_PTR>(app));
+        ApplyTheme(*app);
         EnableWindow(app->reset, FALSE);
         DragAcceptFiles(window, TRUE);
         CreateRenderer(*app);
@@ -1716,6 +1993,14 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == AnimTimer) StepAnimation(*app);
         return 0;
+    case WM_SETTINGCHANGE:
+        // Windows broadcasts "ImmersiveColorSet" when the app mode changes: one registry read,
+        // and a repaint only when Automatic actually flips between dark and light.
+        if (app->themeMode == stl::ThemeAuto && lp &&
+            CompareStringOrdinal(reinterpret_cast<const wchar_t*>(lp), -1, L"ImmersiveColorSet", -1, TRUE) == CSTR_EQUAL &&
+            stl::SystemPrefersDark() != ui.dark)
+            ApplyTheme(*app);
+        return DefWindowProcW(window, msg, wp, lp);
     case RendererLost:
         RestartRenderer(*app);
         return 0;
@@ -1735,64 +2020,17 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         DragFinish(drop);
         return 0;
     }
-    case WM_DRAWITEM: {
-        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-        const bool main = item.CtlID == OpenButton || item.CtlID == ConfirmButton;
-        const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-        const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-        const auto fill = main ? (pressed ? RGB(88, 197, 226) : RGB(120, 218, 244))
-                               : (pressed ? RGB(50, 69, 91) : RGB(34, 49, 69));
-        SetDCBrushColor(item.hDC, fill);
-        FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        const auto label = lang::Text(item.CtlID == LoadColorButton ? (app->loading ? IDS_LOADING_COLORS : IDS_LOAD_COLORS)
-                             : item.CtlID == OpenButton ? IDS_OPEN_MODEL : item.CtlID == ConfirmButton ? IDS_CONFIRM_LOAD
-                             : item.CtlID == CancelLoadButton ? IDS_CANCEL : item.CtlID == ResetButton ? IDS_RESET_VIEW
-                             : IDS_SETTINGS);
-        DrawTextLine(item.hDC, label, item.rcItem, app->bodyFont,
-                     main ? Background : (disabled ? RGB(120, 140, 158) : Primary),
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (item.itemState & ODS_FOCUS) {
-            RECT focus = item.rcItem;
-            InflateRect(&focus, -3, -3);
-            DrawFocusRect(item.hDC, &focus);
-        }
+    case WM_DRAWITEM:
+        DrawButton(*app, *reinterpret_cast<DRAWITEMSTRUCT*>(lp));
         return TRUE;
-    }
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
         RECT rect{};
         GetClientRect(window, &rect);
         FillRect(dc, &paint.rcPaint, app->panelBrush);
-        DrawTextLine(dc, L"STL Quick View", {app->Px(20), 0, rect.right - app->Px(325), app->Px(68)},
-                     app->titleFont, Primary, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        std::wstring footer = lang::Text(IDS_FOOTER_HINT);
-        if (app->faces > 0) {
-            // Describe the shown part, or the whole model.
-            const bool single = app->selectedPart >= 0 && size_t(app->selectedPart) < app->partList.size();
-            const auto* part = single ? &app->partList[size_t(app->selectedPart)] : nullptr;
-            const double dims[3] = {part ? part->size[0] : app->mesh.width, part ? part->size[1] : app->mesh.depth,
-                                    part ? part->size[2] : app->mesh.height};
-            // A unit stated in the file (3MF) wins over the setting.
-            const wchar_t* suffix = UnitSuffix(*app);
-            wchar_t metadata[200]{};
-            swprintf_s(metadata, L"   ·   X %.5g × Y %.5g × Z %.5g%ls", dims[0], dims[1], dims[2], suffix);
-            footer = app->filename + (part ? L" › " + part->name : std::wstring()) + L"   |   " +
-                     lang::Text(IDS_FOOTER_FACES, {Grouped(part ? part->count : app->faces)}) + metadata;
-            if (const auto grid = GridFor(*app); grid.step > 0)
-                footer += L"   ·   " + lang::Text(IDS_FOOTER_GRID, {FormatLength(grid.step, EffectiveUnit(*app)) + suffix});
-            footer += L"   ·   " + app->format;
-            if (app->hasColor) footer += lang::Text(app->colorsLoaded ? IDS_FOOTER_COLORS_LOADED : IDS_FOOTER_COLORS_AVAILABLE);
-            if (app->sliced) footer += L"   ·   " + lang::Text(IDS_FOOTER_SLICED);
-            if (app->gpuModel) {
-                footer += L"   ·   " + app->renderer->Api();
-                if (app->renderer->Software()) footer += lang::Text(IDS_FOOTER_SOFTWARE);
-            } else {
-                footer += L"   ·   " + lang::Text(IDS_FOOTER_CPU);
-            }
-        }
-        DrawTextLine(dc, footer, {app->Px(20), rect.bottom - app->Px(46), rect.right - app->Px(20), rect.bottom},
-                     app->bodyFont, Secondary, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        PaintHeader(*app, dc);
+        PaintStatus(*app, dc, {0, rect.bottom - app->Px(36), rect.right, rect.bottom});
         EndPaint(window, &paint);
         return 0;
     }
@@ -1805,6 +2043,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         app->partsSmall.reset();
         app->partsFamily.reset();
         DeleteObject(app->bodyFont);
+        DeleteObject(app->strongFont);
         DeleteObject(app->titleFont);
         DeleteObject(app->panelBrush);
         PostQuitMessage(0);

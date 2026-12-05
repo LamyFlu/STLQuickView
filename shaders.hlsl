@@ -45,6 +45,10 @@ float4 MeshPS(MeshOut input) : SV_Target {
         const float3 halfway = normalize(keyDirection.xyz + toViewer);
         color += terms.y * pow(saturate(dot(n, halfway)), terms.z);
     }
+    // Dark surfaces: a soft rim where they turn away from the viewer, so edges and silhouettes
+    // read against a dark background. Fades out for mid-tone and lighter colours.
+    const float darkness = saturate((0.32 - dot(base, float3(0.299, 0.587, 0.114))) / 0.32);
+    color += darkness * 0.22 * pow(1 - saturate(dot(n, toViewer)), 2) * float3(0.85, 0.9, 1);
     return float4(saturate(color), 1);
 }
 

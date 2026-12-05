@@ -15,7 +15,7 @@
     <String Id="MeshTypeName" Value="3D model" />
     <String Id="AppDescription" Value="Quick viewer for STL, 3MF, OBJ and PLY 3D models." />
     <String Id="DialogTitle" Value="[ProductName] Setup" />
-    <String Id="VersionLine" Value="Version [ProductVersion]" />
+    <String Id="VersionLine" Value="Version [QV_VERSION]" />
     <String Id="WelcomeDescription" Value="Installs the viewer, File Explorer previews and model thumbnails." />
     <String Id="ScopeLabel" Value="Install for:" />
     <String Id="ScopeUser" Value="Only me (no administrator rights needed)" />

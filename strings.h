@@ -135,6 +135,11 @@
 #define IDS_GROUP_GENERAL                1131
 #define IDS_CLOSE                        1132
 #define IDS_SETTINGS_TITLE               1133
+#define IDS_THEME                        1134
+#define IDS_THEME_AUTO                   1135
+#define IDS_THEME_DARK                   1136
+#define IDS_THEME_LIGHT                  1137
+#define IDS_THEME_CUSTOM                 1138
 
 #ifndef RC_INVOKED
 #include <initializer_list>
