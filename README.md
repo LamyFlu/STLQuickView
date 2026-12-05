@@ -1,12 +1,14 @@
 # STL Quick View
 
-[English](#english)
+[English](#english) | [English user guide](docs/GUIDE.en-US.md)
 
 輕巧、開啟快速的 Windows 3D 模型檢視器，支援 STL、3MF、OBJ 和 PLY。安裝後，檔案總管也能直接預覽模型並顯示縮圖，不必另外開啟切片軟體。
 
 適用於 Windows 10（1607 以上）與 Windows 11 x64，介面提供繁體中文與英文。
 
 **[下載最新正式版](https://github.com/LamyFlu/STLQuickView/releases/latest)**：下載 MSI 後雙擊安裝即可。想先試用新介面，可下載 **[2.0.0 Beta](https://github.com/LamyFlu/STLQuickView/releases/tag/v2.0.0-beta)**。
+
+![STL Quick View 2.0.0 Beta 深色主題](docs/images/viewer-dark.png)
 
 ## 主要功能
 
@@ -16,6 +18,10 @@
 - **介面主題**（2.0 Beta）：自動（跟隨系統）、深色、淺色與自訂背景，切換時不會改變模型顏色。
 - **檔案總管預覽與縮圖**：按 `Alt+P` 開啟預覽窗格即可看到模型；3MF 會優先使用切片軟體存入的盤面圖片當作縮圖。
 - **大型檔案**：最多可開啟 3,000 萬個三角面的模型，載入前會提醒預估的記憶體用量。
+
+![淺色主題與物件清單](docs/images/viewer-light.png)
+
+![檔案總管縮圖與預覽窗格](docs/images/explorer-preview.png)
 
 ## 操作方式
 
@@ -55,6 +61,8 @@ The app and the installer are available in English and Traditional Chinese. The 
 - Drag a file into the window or press `Ctrl+O`. Left-drag to rotate, right- or middle-drag to pan, and scroll to zoom.
 - Shows filament and paint colors from Bambu Studio, OrcaSlicer and PrusaSlicer 3MF files, and colors stored in STL, OBJ and PLY files.
 - In File Explorer, press `Alt+P` to open the preview pane.
+
+See the [English user guide](docs/GUIDE.en-US.md) for details.
 
 ## 授權
 

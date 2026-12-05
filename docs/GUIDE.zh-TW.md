@@ -2,7 +2,9 @@
 
 Windows 10 1607 以上及 Windows 11 的原生 x64 模型檢視器，支援 STL、3MF、OBJ 和 PLY，並提供檔案總管預覽與模型縮圖。
 
-從 [GitHub Releases](https://github.com/LamyFlu/STLQuickView/releases/latest) 下載 Windows x64 MSI，雙擊安裝。
+從 [GitHub Releases](https://github.com/LamyFlu/STLQuickView/releases/latest) 下載 Windows x64 MSI，雙擊安裝。英文說明見 [English user guide](GUIDE.en-US.md)。
+
+![STL Quick View 2.0.0 Beta 深色主題](images/viewer-dark.png)
 
 ## 開啟模型
 
@@ -34,6 +36,8 @@ Windows 10 1607 以上及 Windows 11 的原生 x64 模型檢視器，支援 STL�
 - 雙顯示卡筆電會直接要求使用獨立顯示卡（Direct3D 透過 DXGI 選擇高效能顯示卡；OpenGL 透過 NVIDIA Optimus／AMD 切換顯示卡設定），MSI「只為我安裝」時也會在 Windows 圖形設定中將本程式設為高效能（這個設定只能逐一使用者設定）。
 
 ## 檔案總管整合
+
+![檔案總管縮圖與預覽窗格](images/explorer-preview.png)
 
 執行 `StlQuickView-<版本>-win-x64.msi`（例如 `StlQuickView-2.0.0-beta-win-x64.msi`），第一頁先選擇安裝程式使用中文或英文，之後會啟用檔案總管預覽與模型縮圖、註冊專用 STL 圖示，並建立開始功能表捷徑。安裝完成頁有「開啟預設應用程式設定」按鈕，需要時再按，可在 Windows 設定中把 STL Quick View 設為預設；按「完成」不會自動開啟設定。
 
