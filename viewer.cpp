@@ -189,6 +189,7 @@ private:
 };
 
 std::vector<render::Vertex> BuildVertices(const stl::Mesh& mesh, COLORREF fallback) {
+    fallback = stl::ShadeColor(fallback);   // OpenGL reads it per vertex; Direct3D uses the material
     std::vector<render::Vertex> vertices(mesh.triangles.size() * 3);
     render::Vertex* out = vertices.data();
     for (size_t i = 0; i < mesh.triangles.size(); ++i) {

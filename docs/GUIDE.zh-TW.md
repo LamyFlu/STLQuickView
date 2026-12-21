@@ -4,7 +4,7 @@ Windows 10 1607 以上及 Windows 11 的原生 x64 模型檢視器，支援 STL�
 
 從 [GitHub Releases](https://github.com/LamyFlu/STLQuickView/releases/latest) 下載 Windows x64 MSI，雙擊安裝。英文說明見 [English user guide](GUIDE.en-US.md)。
 
-![STL Quick View 2.0.0 Beta 深色主題](images/viewer-dark.png)
+![STL Quick View 2.0 深色主題](images/viewer-dark.png)
 
 ## 開啟模型
 
@@ -39,12 +39,12 @@ Windows 10 1607 以上及 Windows 11 的原生 x64 模型檢視器，支援 STL�
 
 ![檔案總管縮圖與預覽窗格](images/explorer-preview.png)
 
-執行 `StlQuickView-<版本>-win-x64.msi`（例如 `StlQuickView-2.0.0-beta-win-x64.msi`），第一頁先選擇安裝程式使用中文或英文，之後會啟用檔案總管預覽與模型縮圖、註冊專用 STL 圖示，並建立開始功能表捷徑。安裝完成頁有「開啟預設應用程式設定」按鈕，需要時再按，可在 Windows 設定中把 STL Quick View 設為預設；按「完成」不會自動開啟設定。
+執行 `StlQuickView-<版本>-win-x64.msi`（例如 `StlQuickView-2.0.0-win-x64.msi`），第一頁先選擇安裝程式使用中文或英文，之後會啟用檔案總管預覽與模型縮圖、註冊專用 STL 圖示，並建立開始功能表捷徑。安裝完成頁有「開啟預設應用程式設定」按鈕，需要時再按，可在 Windows 設定中把 STL Quick View 設為預設；按「完成」不會自動開啟設定。
 
 首次安裝時可在歡迎頁選擇安裝對象與位置：
 
 - **只為我安裝**（預設）：不需系統管理員權限，預設位置為 `%LOCALAPPDATA%\STL Quick View`，請選擇自己可寫入的資料夾。
-- **為這台電腦的所有使用者安裝**：按下有盾牌圖示的「安裝」後，Windows 會要求系統管理員權限。預設位置為 `C:\Program Files\STL Quick View`，檢視器、檔案總管預覽與縮圖會套用到每個使用者，開始功能表捷徑也放在所有使用者共用的位置。3MF 預覽與縮圖會取代 Windows 內建 3D 檢視器的設定，移除時恢復；若已有其他程式的設定則保留。以命令列安裝時可用 `msiexec /i StlQuickView-2.0.0-beta-win-x64.msi ALLUSERS=1`。
+- **為這台電腦的所有使用者安裝**：按下有盾牌圖示的「安裝」後，Windows 會要求系統管理員權限。預設位置為 `C:\Program Files\STL Quick View`，檢視器、檔案總管預覽與縮圖會套用到每個使用者，開始功能表捷徑也放在所有使用者共用的位置。3MF 預覽與縮圖會取代 Windows 內建 3D 檢視器的設定，移除時恢復；若已有其他程式的設定則保留。以命令列安裝時可用 `msiexec /i StlQuickView-2.0.0-win-x64.msi ALLUSERS=1`。
 
 新版 MSI 可直接覆蓋安裝舊版或相同版本，會沿用原本的安裝對象與位置；不能安裝比現有版本舊的版本。若要從「只為我安裝」改成「所有使用者」，請先移除目前版本再安裝。
 

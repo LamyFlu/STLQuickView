@@ -69,12 +69,12 @@ On laptops with two graphics cards, the app asks for the dedicated GPU (Direct3D
 
 ## Installing
 
-Run `StlQuickView-<version>-win-x64.msi` (for example `StlQuickView-2.0.0-beta-win-x64.msi`). The first page lets you choose English or Chinese for the installer. It turns on File Explorer previews and thumbnails, registers the STL icon and adds a Start menu shortcut.
+Run `StlQuickView-<version>-win-x64.msi` (for example `StlQuickView-2.0.0-win-x64.msi`). The first page lets you choose English or Chinese for the installer. It turns on File Explorer previews and thumbnails, registers the STL icon and adds a Start menu shortcut.
 
 On first install, choose who to install for:
 
 - **Only me** (default): no administrator rights needed. The default location is `%LOCALAPPDATA%\STL Quick View`.
-- **All users of this PC**: Windows asks for administrator rights. The default location is `C:\Program Files\STL Quick View`, and the viewer, previews and thumbnails work for every user. The 3MF preview and thumbnail replace the settings of the built-in Windows 3D Viewer and are restored when you uninstall; settings from other apps are kept. From the command line: `msiexec /i StlQuickView-2.0.0-beta-win-x64.msi ALLUSERS=1`.
+- **All users of this PC**: Windows asks for administrator rights. The default location is `C:\Program Files\STL Quick View`, and the viewer, previews and thumbnails work for every user. The 3MF preview and thumbnail replace the settings of the built-in Windows 3D Viewer and are restored when you uninstall; settings from other apps are kept. From the command line: `msiexec /i StlQuickView-2.0.0-win-x64.msi ALLUSERS=1`.
 
 A newer MSI installs over an older or the same version and keeps the original choice and location. An older version can't be installed over a newer one. To switch from **Only me** to **All users**, uninstall first.
 
