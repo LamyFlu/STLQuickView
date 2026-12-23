@@ -147,4 +147,5 @@ BEGIN
     IDS_THEME_DARK                   "深色"
     IDS_THEME_LIGHT                  "淺色"
     IDS_THEME_CUSTOM                 "自訂"
+    IDS_SHOW_PREVIEW_COLORS          "在檔案總管預覽窗格顯示模型顏色"
 END

@@ -109,6 +109,10 @@ inline uint32_t ShadeColor(uint32_t c) {
     return (c & 0xff000000u) | lift(r) | (lift(g) << 8) | (lift(b) << 16);
 }
 ThemeMode ReadThemeMode();
+// Whether the Explorer preview pane reads and shows the file's own colours ("PreviewColors", on by
+// default).
+inline constexpr wchar_t PreviewColorsSetting[] = L"PreviewColors";
+bool ReadPreviewColors();
 COLORREF ReadCustomBackground();   // the custom theme's background
 // Windows "app mode". Dark when it cannot be read.
 bool SystemPrefersDark();

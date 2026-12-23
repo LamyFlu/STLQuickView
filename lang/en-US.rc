@@ -147,4 +147,5 @@ BEGIN
     IDS_THEME_DARK                   "Dark"
     IDS_THEME_LIGHT                  "Light"
     IDS_THEME_CUSTOM                 "Custom"
+    IDS_SHOW_PREVIEW_COLORS          "Show model colors in the File Explorer preview pane"
 END

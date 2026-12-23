@@ -781,7 +781,7 @@ void ToggleGrid(App& app) {
 enum : int {
     SetPerspective = 200, SetAxes, SetGrid, SetUnits, SetUnitNote, SetBackground, SetModel, SetResetColors,
     SetLanguage, SetRenderer, SetRendererNote, SetAutoColors /* + ColorFormats index */,
-    SetTheme = 230
+    SetTheme = 230, SetPreviewColors
 };
 constexpr wchar_t SettingsClass[] = L"StlQuickView.Settings";
 HFONT settingsFont{};
@@ -897,13 +897,15 @@ int BuildSettings(App& app, HWND window) {
         SetResetColors);
     y += Row + 20;
 
-    // Automatic colour loading, one box per format.
-    y = group(IDS_MENU_AUTO_COLORS, y, 1);
+    // Automatic colour loading, one box per format, then colours in the Explorer preview pane.
+    y = group(IDS_MENU_AUTO_COLORS, y, 2);
     for (int i = 0; i < int(std::size(ColorFormats)); ++i) {
         const HWND box = add(L"BUTTON", ColorFormats[i], BS_AUTOCHECKBOX | WS_TABSTOP | (i == 0 ? WS_GROUP : 0),
                              Inner + i * 100, y, 90, 22, SetAutoColors + i);
         SendMessageW(box, BM_SETCHECK, app.autoColors[i] ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    y += Row;
+    check(IDS_SHOW_PREVIEW_COLORS, stl::ReadPreviewColors(), Inner, y, Width - 2 * Inner, SetPreviewColors, true);
     y += Row + 12;
 
     // General: language (names in their own language) and renderer.
@@ -966,6 +968,7 @@ LRESULT CALLBACK SettingsProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if (id == SetGrid && checked() != app->showGrid) ToggleGrid(*app);
             if (id == SetBackground || id == SetModel || id == SetResetColors)
                 ChangeColor(*app, window, id == SetBackground ? 1 : id == SetModel ? 2 : 3);
+            if (id == SetPreviewColors) WriteSetting(stl::PreviewColorsSetting, checked());   // read by the next preview
             if (id >= SetAutoColors && id < SetAutoColors + int(std::size(ColorFormats))) {
                 const int format = id - SetAutoColors;
                 app->autoColors[format] = checked();

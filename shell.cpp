@@ -25,8 +25,12 @@ constexpr uint64_t ThumbnailUnpacked = 256ull * 1024 * 1024;
 constexpr UINT MaxPictureSide = 1024, MaxRenderSide = 512;
 constexpr stl::View Overview{0.65, 0.62};
 constexpr int Supersample = 2;
+// Pixels one picture may visit before Render stops: well above what layered models with large flat
+// faces need, because stopping early leaves the picture unfinished. At worst about half a second.
+constexpr uint64_t PixelBudget = 96'000'000;
 // Explorer previews and thumbnails draw the viewer's default silver-grey model whatever model
-// colour the user picked, so every file looks the same. The preview pane's background follows
+// colour the user picked, so every file looks the same. Previews show the file's own colours over
+// it unless that is turned off (ReadPreviewColors). The preview pane's background follows
 // the viewer's theme (Automatic: the Windows app mode); thumbnails are transparent.
 stl::Palette ShellPalette() { return {stl::ReadPalette().background, stl::Palette{}.model}; }
 // Preview pane text for the background: "paper" or ink, and "pencil"; X/Y/Z in the axis colours.
@@ -37,7 +41,7 @@ COLORREF MutedOn(COLORREF background) { return stl::IsDarkColor(background) ? RG
 stl::Frame RenderOverview(const stl::Mesh& mesh, int side, double fill, bool transparent) {
     const auto view = stl::FitView(mesh, Overview, fill);
     const auto frame = stl::Render(mesh, side * Supersample, side * Supersample, view, stl::MaxFaces,
-                                   24'000'000, ShellPalette(), transparent);
+                                   PixelBudget, ShellPalette(), transparent);
     return stl::Downsample(frame, Supersample);
 }
 std::atomic<long> live{};
@@ -143,7 +147,7 @@ public:
         try {
             std::wstring name;
             const auto bytes = input.ReadBytes(&name);
-            const auto model = model::Load(name, bytes);
+            const auto model = LoadForPreview(name, bytes);
             if (model.mesh.triangles.empty()) throw std::runtime_error("No model geometry.");
             frame = RenderOverview(model.mesh, 400, 0.86, false);
             caption = Caption(model);
@@ -276,6 +280,17 @@ private:
         DeleteObject(strong);
         EndPaint(window, &paint);
         return 0;
+    }
+
+    // With the file's colours when the setting is on; if they can't be read, the shape alone.
+    static model::Model LoadForPreview(const std::wstring& name, std::span<const char> bytes) {
+        if (stl::ReadPreviewColors()) {
+            try {
+                return model::Load(name, bytes, 0, {}, true);
+            } catch (...) {
+            }
+        }
+        return model::Load(name, bytes);
     }
 
     struct Run { std::wstring text; COLORREF color; bool strong; };

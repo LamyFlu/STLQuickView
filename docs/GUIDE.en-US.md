@@ -25,6 +25,7 @@ When a file has several objects, they are listed on the left. Click an object to
 
 - If a model has color information, a note appears at the top left. Click **Load colors** to show the colors. Colors are read only when you ask for them, so files open faster.
 - To load colors automatically, open **Settings** and tick the formats under **Load colors automatically when opening** (3MF, STL, OBJ, PLY).
+- The File Explorer preview pane shows colors by default. To show plain silver-grey models instead, untick **Show model colors in the File Explorer preview pane** in the same group. The change applies the next time you select a file.
 - Supported 3MF colors: display colors of standard base materials, vertex color groups, and filament assignments and painting from Bambu Studio and OrcaSlicer (`paint_color`) and PrusaSlicer (`mmu_segmentation`). When paint splits one triangle into several colors, the color covering the most area is used. Textures and transparent materials are shown with their plain surface color.
 - A 3MF file that contains G-code is marked as sliced. If the package also includes the model, you can still view it. A package with only G-code shows a note instead.
 
@@ -69,12 +70,12 @@ On laptops with two graphics cards, the app asks for the dedicated GPU (Direct3D
 
 ## Installing
 
-Run `StlQuickView-<version>-win-x64.msi` (for example `StlQuickView-2.0.0-win-x64.msi`). The first page lets you choose English or Chinese for the installer. It turns on File Explorer previews and thumbnails, registers the STL icon and adds a Start menu shortcut.
+Run `StlQuickView-<version>-win-x64.msi` (for example `StlQuickView-2.1.0-win-x64.msi`). The first page lets you choose English or Chinese for the installer. It turns on File Explorer previews and thumbnails, registers the STL icon and adds a Start menu shortcut.
 
 On first install, choose who to install for:
 
 - **Only me** (default): no administrator rights needed. The default location is `%LOCALAPPDATA%\STL Quick View`.
-- **All users of this PC**: Windows asks for administrator rights. The default location is `C:\Program Files\STL Quick View`, and the viewer, previews and thumbnails work for every user. The 3MF preview and thumbnail replace the settings of the built-in Windows 3D Viewer and are restored when you uninstall; settings from other apps are kept. From the command line: `msiexec /i StlQuickView-2.0.0-win-x64.msi ALLUSERS=1`.
+- **All users of this PC**: Windows asks for administrator rights. The default location is `C:\Program Files\STL Quick View`, and the viewer, previews and thumbnails work for every user. The 3MF preview and thumbnail replace the settings of the built-in Windows 3D Viewer and are restored when you uninstall; settings from other apps are kept. From the command line: `msiexec /i StlQuickView-2.1.0-win-x64.msi ALLUSERS=1`.
 
 A newer MSI installs over an older or the same version and keeps the original choice and location. An older version can't be installed over a newer one. To switch from **Only me** to **All users**, uninstall first.
 
@@ -96,7 +97,7 @@ Add `-Thumbnails` to turn on thumbnails, or `-Uninstall` to remove it. If you us
 
 ![File Explorer thumbnails and preview pane](images/explorer-preview.png)
 
-Press `Alt+P` in File Explorer to open the preview pane. Select an STL, 3MF, OBJ or PLY file to see the model from above at an angle, with its X × Y × Z size below. The preview background follows the app's theme, and the model is always silver-grey.
+Press `Alt+P` in File Explorer to open the preview pane. Select an STL, 3MF, OBJ or PLY file to see the model from above at an angle, with its X × Y × Z size below. The preview background follows the app's theme, and the model is shown with the colors in the file; parts without colors are silver-grey. You can turn the colors off in Settings. Thumbnails are not affected by that setting. Colors that an OBJ file keeps in a separate `.mtl` file can't be shown in the preview pane; open the file in the app to see them.
 
 - Previews and thumbnails read files up to 64 MiB. Open bigger models in the app. Files over 128 MiB or 2 million triangles show the triangle count and an estimate of the memory needed first; click **Load anyway** to open them, up to 2 GiB or 30 million triangles.
 - In **Medium icons** view or larger, STL, OBJ and PLY files show a transparent silver-grey thumbnail.

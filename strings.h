@@ -140,6 +140,7 @@
 #define IDS_THEME_DARK                   1136
 #define IDS_THEME_LIGHT                  1137
 #define IDS_THEME_CUSTOM                 1138
+#define IDS_SHOW_PREVIEW_COLORS          1139
 
 #ifndef RC_INVOKED
 #include <initializer_list>
